@@ -15,6 +15,9 @@ CARD_REQUIRE_MOUNT = _flag("CARD_REQUIRE_MOUNT", "1")
 
 # Root of the archive on the 8TB drive.
 ARCHIVE_DIR = Path(os.environ.get("ARCHIVE_DIR", "/archive"))
+# Refuse to write unless the archive is really the 8TB drive (see guard.py).
+# Only turn this off for testing with a folder on the SSD.
+ARCHIVE_REQUIRE_DRIVE = _flag("ARCHIVE_REQUIRE_DRIVE", "1")
 INBOX_DIR = ARCHIVE_DIR / "inbox"
 PHOTO_ORIGINALS = ARCHIVE_DIR / "photos" / "originals"
 VIDEO_ORIGINALS = ARCHIVE_DIR / "video" / "originals"

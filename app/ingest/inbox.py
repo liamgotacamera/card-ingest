@@ -8,7 +8,7 @@ import os
 import re
 from pathlib import Path
 
-from . import config
+from . import config, guard
 
 DAY = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?: (.+))?$")
 SIDECAR_EXTS = (".rrdata", ".xmp")
@@ -74,6 +74,9 @@ def clean_name(name: str) -> str:
 
 def file_shoot(folder: str, name: str) -> str:
     """Move an inbox folder into photos/originals. Returns the new path."""
+    problem = guard.archive_problem()
+    if problem:
+        raise FileError(problem)
     m = DAY.match(folder or "")
     src = config.INBOX_DIR / (folder or "")
     if not m or src.parent != config.INBOX_DIR or not src.is_dir():

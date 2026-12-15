@@ -14,7 +14,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import config, db, naming
+from . import config, db, guard, naming
 
 CHUNK = 8 * 1024 * 1024
 
@@ -120,8 +120,10 @@ class CopyJob:
 
     def _run(self, items: list):
         try:
+            problem = guard.archive_problem()
+            if problem:
+                raise CopyError(problem)
             need = sum(i.total_size for i in items)
-            config.ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
             free = shutil.disk_usage(config.ARCHIVE_DIR).free
             if free < need * 1.02 + 1024 ** 3:
                 raise CopyError(
@@ -129,6 +131,9 @@ class CopyJob:
                 )
             videos = 0
             for item in items:
+                if guard.archive_problem():
+                    raise CopyError("The archive drive disappeared during the copy. "
+                                    "Files copied so far are safe; reconnect the drive and copy again.")
                 self._update(current=item.src.name)
                 try:
                     main_dest, main_hash = None, None

@@ -102,7 +102,8 @@ const $ = (id) => document.getElementById(id);
 const typed = {};          // shoot names being typed, kept across refreshes
 let lastInbox = "";
 let busy = false;
-let flash = null;          // { msg, until } for errors from button clicks
+let flash = null;
+let archiveProblem = "";   // set when the 8TB drive is not mounted          // { msg, until } for errors from button clicks
 
 function gb(bytes) {
   if (bytes == null) return "?";
@@ -128,6 +129,7 @@ async function post(path, body) {
 
 function showErrors(list) {
   if (flash && Date.now() < flash.until) list = [flash.msg, ...list];
+  if (archiveProblem) list = [archiveProblem, ...list];
   $("errors").innerHTML = list.length
     ? '<div class="notice"><strong>Needs attention</strong><ul>' +
       list.map((e) => "<li>" + esc(e) + "</li>").join("") + "</ul></div>"
@@ -138,7 +140,7 @@ function renderCard(card, job) {
   const running = job.status === "running";
   $("card-actions").hidden = !card.present;
   $("days").hidden = !card.present || card.days.length === 0;
-  $("copy").disabled = running || card.scanning || card.new_files === 0;
+  $("copy").disabled = running || card.scanning || card.new_files === 0 || !!archiveProblem;
   $("rescan").disabled = running || card.scanning;
   $("eject").disabled = running;
 
@@ -198,7 +200,7 @@ function renderCard(card, job) {
 }
 
 function renderInbox(list) {
-  const json = JSON.stringify(list);
+  const json = JSON.stringify(list) + archiveProblem;
   if (json === lastInbox) return;
   lastInbox = json;
   if (list.length === 0) {
@@ -212,7 +214,7 @@ function renderInbox(list) {
       plural(s.photos, "photo") + ", " + s.edited + " edited</span></div>" +
       '<div><input type="text" data-folder="' + esc(s.folder) + '" placeholder="Shoot name, e.g. Copenhagen" value="' + esc(name) + '" aria-label="Shoot name for ' + esc(s.day) + '">' +
       '<div class="meta">' + gb(s.bytes) + ". " + backup + "</div></div>" +
-      '<div><button data-file="' + esc(s.folder) + '">File to archive</button></div></div>';
+      '<div><button data-file="' + esc(s.folder) + '"' + (archiveProblem ? " disabled" : "") + '>File to archive</button></div></div>';
   }).join("");
 }
 
@@ -220,6 +222,7 @@ async function refresh() {
   try {
     const res = await fetch("/api/state", { cache: "no-store" });
     const st = await res.json();
+    archiveProblem = st.archive_problem || "";
     renderCard(st.card, st.job);
     renderInbox(st.inbox);
     $("footer").textContent = "Archive drive: " + gb(st.archive_free) + " free. " +

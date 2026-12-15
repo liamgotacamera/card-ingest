@@ -6,6 +6,7 @@ services:
     environment:
       CARD_DIR: /fake-card
       CARD_REQUIRE_MOUNT: "0"
+      ARCHIVE_REQUIRE_DRIVE: "0"     # the test archive is on the SSD on purpose
     volumes:
       - type: bind
         source: /tmp/fake-card

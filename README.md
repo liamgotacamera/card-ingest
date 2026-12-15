@@ -20,6 +20,7 @@ Immich indexes `photos/exports` and `video/originals` only. Phone photos go to I
 
 ## How it keeps files safe
 
+- **It never writes to the SSD by mistake.** Copying and filing stop unless the archive has the marker file `.card-ingest-archive` and sits on a different drive from `/var/lib/card-ingest`. If the 8TB drive isn't mounted, the page says so and the buttons are disabled.
 - **The card is never written to.** The host mounts it read-only, and the container sees it read-only too. Format cards in the camera.
 - **Every file is checked.** The app copies to a hidden `.part` file, flushes it to disk, reads it back from the disk and compares SHA-256 hashes. Only then does it get its real name. A copy that fails the check is removed and reported.
 - **Nothing is overwritten.** A different file with the same name gets a `-1` suffix. Filing refuses to merge if names clash.
@@ -32,7 +33,7 @@ On the Mac mini:
 
 ```bash
 sudo apt install libimage-exiftool-perl          # for the fake card and the tests
-python3 -m unittest discover -s tests            # 10 tests
+python3 -m unittest discover -s tests            # 15 tests
 dev/make-fake-card.sh /tmp/fake-card             # or: dev/make-fake-card.sh /tmp/fake-card /srv/media-test
 sudo mkdir -p /media/ingest /var/lib/card-ingest && sudo chown $USER /var/lib/card-ingest
 cp .env.example .env                             # set ARCHIVE_DIR=/srv/archive-test for now
@@ -43,6 +44,14 @@ Then open `http://192.168.0.127:8090` on the MacBook. To start over, delete `/sr
 
 ## Install for real (once the card reader and 8TB drive are in)
 
+0. Mount the 8TB drive at `/srv/archive` by UUID with `nofail` in `/etc/fstab`. Lock the bare mount point before mounting, then mark the drive:
+   ```bash
+   sudo mkdir -p /srv/archive && sudo chattr +i /srv/archive   # while NOT mounted: nothing can be written into the empty folder
+   sudo mount /srv/archive
+   sudo touch /srv/archive/.card-ingest-archive                 # on the drive itself
+   sudo mkdir -p /srv/archive/{inbox,photos/originals,photos/exports,video/originals}
+   sudo chown -R $USER: /srv/archive
+   ```
 1. Plug in the card reader with a card in it, then find its IDs:
    ```bash
    lsblk -o NAME,SIZE,FSTYPE,MODEL

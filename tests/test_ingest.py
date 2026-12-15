@@ -17,10 +17,10 @@ sys.path.insert(0, str(ROOT / "app"))
 TMP = Path(tempfile.mkdtemp(prefix="ingest-test-"))
 os.environ.update(
     ARCHIVE_DIR=str(TMP / "archive"), STATE_DIR=str(TMP / "state"),
-    CARD_DIR=str(TMP / "card"), CARD_REQUIRE_MOUNT="0",
+    CARD_DIR=str(TMP / "card"), CARD_REQUIRE_MOUNT="0", ARCHIVE_REQUIRE_DRIVE="0",
 )
 
-from ingest import copier, db, inbox, scanner  # noqa: E402
+from ingest import config, copier, guard, inbox, scanner  # noqa: E402
 
 
 class CopyTests(unittest.TestCase):
@@ -52,10 +52,8 @@ class CopyTests(unittest.TestCase):
 
     def test_bad_copy_is_detected_and_removed(self):
         real = copier._sha256_of
-        calls = {"n": 0}
 
         def corrupt(path):
-            calls["n"] += 1
             return "0" * 64  # read-back never matches
         copier._sha256_of = corrupt
         try:
@@ -92,6 +90,54 @@ class InboxTests(unittest.TestCase):
         for bad in ("../photos", "2026-12-20/../../x", ""):
             with self.assertRaises(inbox.FileError):
                 inbox.file_shoot(bad, "")
+
+
+class ArchiveDriveGuardTests(unittest.TestCase):
+    """With the drive check on, nothing is written to a bare folder on the SSD."""
+
+    def setUp(self):
+        self.saved = (config.ARCHIVE_REQUIRE_DRIVE, config.ARCHIVE_DIR)
+        config.ARCHIVE_REQUIRE_DRIVE = True
+        config.ARCHIVE_DIR = Path(tempfile.mkdtemp(dir=TMP))   # same disk as STATE_DIR
+        config.STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        config.ARCHIVE_REQUIRE_DRIVE, config.ARCHIVE_DIR = self.saved
+
+    def test_missing_marker_blocks_writing(self):
+        self.assertIn("not connected", guard.archive_problem())
+
+    def test_marker_on_the_system_drive_is_not_enough(self):
+        (config.ARCHIVE_DIR / guard.MARKER_NAME).touch()
+        self.assertIn("same drive", guard.archive_problem())
+
+    def test_real_drive_with_marker_is_accepted(self):
+        other = Path("/dev/shm")
+        if not other.is_dir() or os.stat(other).st_dev == os.stat(config.STATE_DIR).st_dev:
+            self.skipTest("no second filesystem to stand in for the 8TB drive")
+        config.ARCHIVE_DIR = Path(tempfile.mkdtemp(dir=other))
+        (config.ARCHIVE_DIR / guard.MARKER_NAME).touch()
+        self.assertEqual(guard.archive_problem(), "")
+        shutil.rmtree(config.ARCHIVE_DIR)
+
+    def test_copy_job_refuses_and_writes_nothing(self):
+        src = config.ARCHIVE_DIR.parent / "guard-src.ARW"
+        src.write_bytes(b"x" * 10)
+        item = scanner.Item(src=src, kind="photo", taken=__import__("datetime").datetime(2026, 12, 20, 14, 0),
+                            subsec="", date_from_file=False, camera="A7III", size=10)
+        job = copier.CopyJob()
+        job.start([item])
+        for _ in range(50):
+            if not job.running:
+                break
+            __import__("time").sleep(0.05)
+        state = job.snapshot()
+        self.assertEqual(state["status"], "error")
+        self.assertEqual(list(config.ARCHIVE_DIR.rglob("*")), [])
+
+    def test_filing_refuses(self):
+        with self.assertRaises(inbox.FileError):
+            inbox.file_shoot("2026-12-20", "Trip")
 
 
 @unittest.skipUnless(shutil.which("exiftool"), "exiftool not installed")

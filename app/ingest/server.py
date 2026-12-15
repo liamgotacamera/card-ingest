@@ -16,7 +16,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, copier, db, inbox, scanner
+from . import config, copier, db, guard, inbox, scanner
 
 STATIC = Path(__file__).parent / "static"
 
@@ -140,6 +140,7 @@ def state() -> dict:
         "job": JOB.snapshot(),
         "inbox": inbox.list_inbox(),
         "archive_free": free,
+        "archive_problem": guard.archive_problem(),
         "last_backup": backup,
     }
 
@@ -190,6 +191,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/copy":
             if not CARD.present():
                 return self._json(409, {"error": "No card is inserted"})
+            problem = guard.archive_problem()
+            if problem:
+                return self._json(409, {"error": problem})
             items = CARD.new_items()
             if not items:
                 return self._json(409, {"error": "Everything on this card is already copied"})
