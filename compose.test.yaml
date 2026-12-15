@@ -1,0 +1,13 @@
+# Try the app before the card reader arrives, against a folder that looks like a card:
+#   dev/make-fake-card.sh /tmp/fake-card
+#   docker compose -f compose.yaml -f compose.test.yaml up --build
+services:
+  ingest:
+    environment:
+      CARD_DIR: /fake-card
+      CARD_REQUIRE_MOUNT: "0"
+    volumes:
+      - type: bind
+        source: /tmp/fake-card
+        target: /fake-card
+        read_only: true

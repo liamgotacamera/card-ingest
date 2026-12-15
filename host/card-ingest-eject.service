@@ -1,0 +1,8 @@
+[Unit]
+Description=Unmount the SD card for card-ingest
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sync
+ExecStart=-/usr/bin/systemd-umount /media/ingest/card
+ExecStartPost=/bin/rm -f /var/lib/card-ingest/eject-request

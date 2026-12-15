@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Card ingest</title>
+<style>
+  :root {
+    --table: #e6ebee;      /* light-table grey */
+    --sheet: #f8fafb;
+    --ink: #1c2227;
+    --muted: #5d6971;
+    --rule: #cfd7dc;
+    --ok: #2b7a57;
+    --wait: #9a5f17;
+    --bad: #b23a3a;
+    --accent: #1f5f8b;
+    --accent-ink: #ffffff;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --table: #151a1e; --sheet: #1d2429; --ink: #e3e8eb; --muted: #95a2aa;
+      --rule: #313b42; --ok: #63bb91; --wait: #e0a458; --bad: #e57d7d;
+      --accent: #7db7e0; --accent-ink: #0f1a22; color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; background: var(--table); color: var(--ink);
+    font: 16px/1.5 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { font-size: 34px; line-height: 1.15; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 20px; font-weight: 600; margin: 48px 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .sheet { background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; }
+  .row { display: grid; gap: 12px; align-items: center; padding: 12px 16px; border-top: 1px solid var(--rule); }
+  .row:first-child { border-top: 0; }
+  .days .row { grid-template-columns: 8.5em 1fr auto; }
+  .inbox .row { grid-template-columns: 8.5em 1fr auto; }
+  .day strong { display: block; }
+  .day span, .meta { color: var(--muted); font-size: 14px; }
+  .ok { color: var(--ok); } .wait { color: var(--wait); } .bad { color: var(--bad); }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 0 0 20px; }
+  button {
+    font: inherit; font-weight: 600; border-radius: 6px; padding: 9px 16px; cursor: pointer;
+    border: 1px solid var(--accent); background: transparent; color: var(--accent);
+  }
+  button.primary { background: var(--accent); color: var(--accent-ink); }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  input[type=text] {
+    font: inherit; width: 100%; padding: 7px 10px; border-radius: 6px;
+    border: 1px solid var(--rule); background: var(--table); color: var(--ink);
+  }
+  .bar { height: 14px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 7px; overflow: hidden; margin: 4px 0 8px; }
+  .bar div { height: 100%; width: 0; background: var(--accent); transition: width .4s linear; }
+  .progress { margin: 0 0 20px; }
+  .notice { padding: 12px 16px; border-left: 4px solid var(--bad); background: var(--sheet); margin: 0 0 20px; }
+  .notice ul { margin: 6px 0 0; padding-left: 20px; }
+  .empty { padding: 20px 16px; color: var(--muted); }
+  footer { margin-top: 48px; color: var(--muted); font-size: 14px; }
+  @media (max-width: 560px) {
+    .days .row, .inbox .row { grid-template-columns: 1fr; }
+    h1 { font-size: 28px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .bar div { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <section aria-live="polite">
+    <h1 id="headline">Looking for a card…</h1>
+    <p class="sub" id="subline"></p>
+    <div id="errors"></div>
+    <div class="progress" id="progress" hidden>
+      <div class="bar"><div id="bar-fill"></div></div>
+      <div class="meta" id="progress-text"></div>
+    </div>
+    <div class="actions" id="card-actions" hidden>
+      <button class="primary" id="copy">Copy new files</button>
+      <button id="rescan">Read card again</button>
+      <button id="eject">Eject card</button>
+    </div>
+    <div class="sheet days" id="days" hidden></div>
+  </section>
+
+  <section>
+    <h2>Inbox</h2>
+    <p class="sub">Copied photos waiting to be edited. Open the inbox folder in RapidRAW; when a shoot is done, file it into the archive.</p>
+    <div class="sheet inbox" id="inbox"></div>
+  </section>
+
+  <footer id="footer"></footer>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const typed = {};          // shoot names being typed, kept across refreshes
+let lastInbox = "";
+let busy = false;
+let flash = null;          // { msg, until } for errors from button clicks
+
+function gb(bytes) {
+  if (bytes == null) return "?";
+  return bytes >= 1e9 ? (bytes / 1e9).toFixed(1) + " GB" : Math.max(1, Math.round(bytes / 1e6)) + " MB";
+}
+function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
+function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function prettyDay(day) {
+  const d = new Date(day + "T12:00:00");
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Ingest": "1" },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "The server answered " + res.status);
+  return data;
+}
+
+function showErrors(list) {
+  if (flash && Date.now() < flash.until) list = [flash.msg, ...list];
+  $("errors").innerHTML = list.length
+    ? '<div class="notice"><strong>Needs attention</strong><ul>' +
+      list.map((e) => "<li>" + esc(e) + "</li>").join("") + "</ul></div>"
+    : "";
+}
+
+function renderCard(card, job) {
+  const running = job.status === "running";
+  $("card-actions").hidden = !card.present;
+  $("days").hidden = !card.present || card.days.length === 0;
+  $("copy").disabled = running || card.scanning || card.new_files === 0;
+  $("rescan").disabled = running || card.scanning;
+  $("eject").disabled = running;
+
+  if (!card.present) {
+    $("headline").textContent = "No card in the reader";
+    $("subline").textContent = "Put an SD card in the Mac mini's card reader. This page updates by itself.";
+  } else if (card.eject_requested) {
+    $("headline").textContent = "Ejecting…";
+    $("subline").textContent = "Take the card out when this page says there is no card.";
+  } else if (card.scanning) {
+    $("headline").textContent = "Reading the card…";
+    $("subline").textContent = "Large cards take a minute.";
+  } else if (card.error) {
+    $("headline").textContent = "The card could not be read";
+    $("subline").textContent = card.error;
+  } else if (card.days.length === 0) {
+    $("headline").textContent = "No photos or videos on this card";
+    $("subline").textContent = "";
+  } else if (card.new_files === 0) {
+    $("headline").textContent = "Everything on this card is copied";
+    $("subline").textContent = "Format the card in the camera once the off-site backup has run.";
+  } else {
+    $("headline").textContent = plural(card.new_files, "new file") + " on the card";
+    $("subline").textContent = gb(card.new_bytes) + " from " + (card.cameras.join(", ") || "the camera");
+  }
+
+  $("days").innerHTML = card.days.map((d) => {
+    const parts = [];
+    if (d.photos) parts.push(plural(d.photos, "photo"));
+    if (d.videos) parts.push(plural(d.videos, "video"));
+    const status = d.new === 0
+      ? '<span class="ok">Copied</span>'
+      : '<span class="wait">' + d.new + " new, " + gb(d.new_bytes) + "</span>";
+    const guess = d.guessed_dates ? '<div class="meta wait">' + plural(d.guessed_dates, "file") + " had no capture date; the file date was used</div>" : "";
+    return '<div class="row"><div class="day"><strong>' + prettyDay(d.day) + "</strong><span>" + d.weekday +
+      "</span></div><div>" + parts.join(", ") + guess + "</div><div>" + status + "</div></div>";
+  }).join("");
+
+  const showProgress = job.status && job.status !== "idle";
+  $("progress").hidden = !showProgress;
+  if (showProgress) {
+    const pct = job.bytes_total ? (100 * job.bytes_done / job.bytes_total) : 100;
+    $("bar-fill").style.width = pct.toFixed(1) + "%";
+    if (running) {
+      const secs = (Date.now() / 1000) - job.started;
+      const rate = secs > 3 ? job.bytes_done / secs : 0;
+      const left = rate ? Math.ceil((job.bytes_total - job.bytes_done) / rate / 60) : null;
+      $("progress-text").textContent = "Copying and checking " + job.files_done + " of " + job.files_total +
+        " (" + gb(job.bytes_done) + " of " + gb(job.bytes_total) + ")" + (left ? ", about " + plural(left, "minute") + " left" : "");
+    } else {
+      const what = [job.photos && plural(job.photos, "photo"), job.videos && plural(job.videos, "video")].filter(Boolean).join(" and ");
+      $("progress-text").textContent = (job.status === "done" ? "Copied and checked " : "Finished with problems: copied ") +
+        (what || "0 files") + ". Photos are in the inbox; videos are in video/originals.";
+    }
+  }
+  showErrors(job.errors || []);
+}
+
+function renderInbox(list) {
+  const json = JSON.stringify(list);
+  if (json === lastInbox) return;
+  lastInbox = json;
+  if (list.length === 0) {
+    $("inbox").innerHTML = '<div class="empty">The inbox is empty. Copied photos appear here, one folder per day.</div>';
+    return;
+  }
+  $("inbox").innerHTML = list.map((s) => {
+    const name = typed[s.folder] ?? s.name;
+    const backup = s.backed_up ? '<span class="ok">In the off-site backup</span>' : '<span class="wait">Waiting for tonight’s backup</span>';
+    return '<div class="row"><div class="day"><strong>' + prettyDay(s.day) + "</strong><span>" +
+      plural(s.photos, "photo") + ", " + s.edited + " edited</span></div>" +
+      '<div><input type="text" data-folder="' + esc(s.folder) + '" placeholder="Shoot name, e.g. Copenhagen" value="' + esc(name) + '" aria-label="Shoot name for ' + esc(s.day) + '">' +
+      '<div class="meta">' + gb(s.bytes) + ". " + backup + "</div></div>" +
+      '<div><button data-file="' + esc(s.folder) + '">File to archive</button></div></div>';
+  }).join("");
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/api/state", { cache: "no-store" });
+    const st = await res.json();
+    renderCard(st.card, st.job);
+    renderInbox(st.inbox);
+    $("footer").textContent = "Archive drive: " + gb(st.archive_free) + " free. " +
+      (st.last_backup ? "Last off-site backup: " + st.last_backup.replace("T", " ") + "." : "No off-site backup recorded yet.");
+  } catch (e) {
+    $("headline").textContent = "The server is not answering";
+    $("subline").textContent = "Check that the card-ingest container is running on the Mac mini.";
+  }
+}
+
+async function act(fn) {
+  if (busy) return;
+  busy = true;
+  try { await fn(); } catch (e) { alertBox(e.message); }
+  busy = false;
+  refresh();
+}
+function alertBox(msg) { flash = { msg, until: Date.now() + 10000 }; }
+
+$("copy").onclick = () => act(() => post("/api/copy"));
+$("rescan").onclick = () => act(() => post("/api/rescan"));
+$("eject").onclick = () => act(() => post("/api/eject"));
+$("inbox").addEventListener("input", (e) => {
+  if (e.target.dataset.folder) typed[e.target.dataset.folder] = e.target.value;
+});
+$("inbox").addEventListener("click", (e) => {
+  const folder = e.target.dataset.file;
+  if (!folder) return;
+  const input = document.querySelector('input[data-folder="' + CSS.escape(folder) + '"]');
+  const name = typed[folder] ?? (input ? input.value : "");
+  act(async () => {
+    await post("/api/file", { folder, name });
+    delete typed[folder];
+    lastInbox = "";
+  });
+});
+
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>

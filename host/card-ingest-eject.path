@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for eject requests from the card-ingest page
+
+[Path]
+PathExists=/var/lib/card-ingest/eject-request
+
+[Install]
+WantedBy=multi-user.target

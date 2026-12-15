@@ -1,0 +1,31 @@
+services:
+  ingest:
+    build: .
+    container_name: card-ingest
+    restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"     # files on the drive belong to you, as with Samba
+    environment:
+      TZ: ${TZ:-Europe/Copenhagen}
+      CARD_DIR: /media/ingest/card
+      ARCHIVE_DIR: /archive
+      STATE_DIR: /state
+      IMMICH_URL: ${IMMICH_URL:-}
+      IMMICH_API_KEY: ${IMMICH_API_KEY:-}
+      IMMICH_LIBRARY_ID: ${IMMICH_LIBRARY_ID:-}
+    ports:
+      # Home network only, like Immich. No ufw rule needed for a bound address.
+      - "${BIND_IP:-192.168.0.127}:${PORT:-8090}:8090"
+    volumes:
+      # rslave: a card mounted on the host after the container started still shows up inside it.
+      - type: bind
+        source: /media/ingest
+        target: /media/ingest
+        read_only: true
+        bind:
+          propagation: rslave
+      - type: bind
+        source: ${ARCHIVE_DIR:?set ARCHIVE_DIR in .env}
+        target: /archive
+      - type: bind
+        source: ${STATE_DIR:-/var/lib/card-ingest}
+        target: /state

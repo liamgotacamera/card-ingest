@@ -1,0 +1,9 @@
+# card-ingest: mount SD cards from ONE specific USB card reader, read-only,
+# at /media/ingest/card. host/install.sh fills in the @...@ values.
+#
+# Matching on the reader's vendor and model IDs keeps this away from the
+# 8TB drive and the T7s, which are USB disks too.
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_VENDOR_ID}=="@VENDOR@", ENV{ID_MODEL_ID}=="@MODEL@", ENV{ID_FS_TYPE}=="vfat|exfat", RUN+="/usr/bin/systemd-mount --no-block --collect --options=ro,nosuid,nodev,noexec,uid=@UID@,gid=@GID@,fmask=0333,dmask=0222 $devnode /media/ingest/card"
+
+# Card pulled out without ejecting: drop the mount (it was read-only, so nothing is lost).
+ACTION=="remove", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_VENDOR_ID}=="@VENDOR@", ENV{ID_MODEL_ID}=="@MODEL@", ENV{ID_FS_TYPE}=="vfat|exfat", RUN+="/usr/bin/systemd-umount /media/ingest/card"

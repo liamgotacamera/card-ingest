@@ -1,0 +1,80 @@
+# card-ingest
+
+Copy SD cards into the home archive from a web page.
+
+Put a card in the Mac mini's USB card reader, open `http://192.168.0.127:8090` on the MacBook, and click **Copy new files**. Each photo goes to the inbox and each video goes to the archive. Every file is renamed by capture time and camera and checked against the card before it counts as copied. When you have edited a shoot in RapidRAW, **File to archive** moves it into `photos/originals`.
+
+## Where files go
+
+```
+ARCHIVE_DIR/
+  inbox/2026-12-20/                          photos waiting to be edited (RapidRAW works here)
+  photos/originals/2026/2026-12-20 Name/     filed shoots: RAW + JPG + .rrdata sidecars
+  photos/exports/2026/2026-12-20 Name/       finished JPGs
+  video/originals/2026/2026-12-20/           videos with their sidecars (.XML, .MOI)
+```
+
+Files are named `20261220-143205_A7III_DSC01234.ARW`. That's the capture time, then the camera, then the camera's own name. Because the camera is in the name, the A7 III, A7R II and A6500 can all use `DSC0xxxx` without clashing. Sony clips keep their `M01.XML` and Canon `.MOD` files keep their `.MOI`, both with the same prefix.
+
+Immich indexes `photos/exports` and `video/originals` only. Phone photos go to Immich's own library.
+
+## How it keeps files safe
+
+- **The card is never written to.** The host mounts it read-only, and the container sees it read-only too. Format cards in the camera.
+- **Every file is checked.** The app copies to a hidden `.part` file, flushes it to disk, reads it back from the disk and compares SHA-256 hashes. Only then does it get its real name. A copy that fails the check is removed and reported.
+- **Nothing is overwritten.** A different file with the same name gets a `-1` suffix. Filing refuses to merge if names clash.
+- **Re-inserting a card is safe.** The page remembers what was copied in `STATE_DIR/ingest.db`, so it shows those files as copied, even after they were filed.
+- **The page shows when it's safe to format.** It marks a shoot "In the off-site backup" once the nightly backup has run after the files arrived. For this to work, the backup script must run `touch /var/lib/card-ingest/last-backup` after each successful run.
+
+## Try it now, before the hardware arrives
+
+On the Mac mini:
+
+```bash
+sudo apt install libimage-exiftool-perl          # for the fake card and the tests
+python3 -m unittest discover -s tests            # 10 tests
+dev/make-fake-card.sh /tmp/fake-card             # or: dev/make-fake-card.sh /tmp/fake-card /srv/media-test
+sudo mkdir -p /media/ingest /var/lib/card-ingest && sudo chown $USER /var/lib/card-ingest
+cp .env.example .env                             # set ARCHIVE_DIR=/srv/archive-test for now
+docker compose -f compose.yaml -f compose.test.yaml up --build
+```
+
+Then open `http://192.168.0.127:8090` on the MacBook. To start over, delete `/srv/archive-test` and `/var/lib/card-ingest/ingest.db`.
+
+## Install for real (once the card reader and 8TB drive are in)
+
+1. Plug in the card reader with a card in it, then find its IDs:
+   ```bash
+   lsblk -o NAME,SIZE,FSTYPE,MODEL
+   udevadm info --query=property /dev/sdX1 | grep -E 'ID_VENDOR_ID|ID_MODEL_ID'
+   ```
+2. Run `sudo host/install.sh VENDOR_ID MODEL_ID`. This installs the udev rule that mounts cards read-only at `/media/ingest/card`, plus the systemd units behind the Eject button.
+3. Pull the card out, put it back in, and check that `findmnt /media/ingest/card` shows it mounted with `ro`.
+4. Set `ARCHIVE_DIR` in `.env` to the real archive and run `docker compose up -d --build`.
+
+The rule matches only that reader's IDs, so it never touches the 8TB drive or the T7s. The installer refuses IDs that belong to a mounted drive. The Mac mini's built-in SD slot doesn't work under Linux, so use a USB reader.
+
+## Editing
+
+**At home:** connect to the Samba share in Finder, open `inbox` in RapidRAW, and pin it. Use the Unedited filter to see what's left. Export into `photos/exports/YEAR/<shoot>/`.
+
+**Away from home:** before leaving, pull the shoot to the MacBook. When you're done, push the edits back. Edits and exports are small, so pushing over Tailscale is fine.
+
+```bash
+mac/shoot pull 2026-12-20     # at home: copies the shoot to ~/Pictures/shoots (or SHOOT_WORK, e.g. a T7)
+mac/shoot push 2026-12-20     # anywhere: sends .rrdata/.xmp sidecars and exports/ back
+```
+
+`push` only adds and updates files. It never deletes anything on the server. It also finds the shoot after it has been filed. Copy `mac/shoot` to `/usr/local/bin` or add `mac/` to your PATH.
+
+## Updating
+
+```bash
+cd /opt/stacks/card-ingest && git pull && docker compose up -d --build
+```
+
+## Not done yet
+
+- Thumbnails on the card page. Sony RAWs carry an embedded JPEG that exiftool can extract.
+- Converting Canon `.MOD` files automatically (convertCanonFiles.py).
+- A Home Assistant notification when a copy finishes.
