@@ -76,6 +76,18 @@ mac/shoot push 2026-12-20     # anywhere: sends .rrdata/.xmp sidecars and export
 
 `push` only adds and updates files. It never deletes anything on the server. It also finds the shoot after it has been filed. Copy `mac/shoot` to `/usr/local/bin` or add `mac/` to your PATH.
 
+## Importing old drives (T7s, SanDisk)
+
+Copy each drive verbatim into `ARCHIVE_DIR/import/<drive>/` and verify it first (see the planning doc). Then, from `/opt/stacks/card-ingest`, as yourself (not sudo):
+
+```bash
+tools/import_sort.py /srv/archive/import/t7-2tb            # dry run: the plan, samples, and what stays behind
+tools/import_sort.py /srv/archive/import/t7-2tb --apply    # move the files
+tools/import_sort.py --undo /srv/archive/import/_manifests/t7-2tb-<time>.csv
+```
+
+It files RAWs and camera JPGs into `photos/originals`, edited JPGs into `photos/exports`, camera clips into `video/originals`, ProRes conversions into `video/converted`, and iPhone files into `import/_phone/<drive>/` for the Immich CLI. Names and camera labels match card copies, so a file that is already in the archive shows up as a duplicate. It only renames files within the 8TB drive, never overwrites, refuses to run unless the archive drive is mounted, and writes a manifest for `--undo`. Files with no date, no camera info, PDFs and other leftovers stay where they are and are listed in `import/_manifests/<drive>-<time>-left-behind.txt`. Add `--file-date` to date undated camera files by their file time.
+
 ## Updating
 
 ```bash
