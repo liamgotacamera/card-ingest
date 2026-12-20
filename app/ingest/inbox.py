@@ -46,7 +46,7 @@ def list_inbox() -> list:
             ext = os.path.splitext(low)[1]
             if ext in config.PHOTO_EXTS:
                 photos += 1
-                raws += ext in (".arw", ".dng", ".cr2", ".cr3", ".nef", ".raf")
+                raws += ext in (".arw", ".dng", ".rw2", ".pef", ".cr2", ".cr3", ".nef", ".raf")
             elif low.endswith(".rrdata"):
                 edited += 1
         shoots.append({

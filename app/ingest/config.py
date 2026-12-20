@@ -44,5 +44,5 @@ CAMERA_NAMES = {
     "ILCE-6500": "A6500",
 }
 
-PHOTO_EXTS = {".arw", ".dng", ".jpg", ".jpeg", ".hif", ".heic", ".cr2", ".cr3", ".nef", ".raf"}
+PHOTO_EXTS = {".arw", ".dng", ".rw2", ".pef", ".jpg", ".jpeg", ".hif", ".heic", ".cr2", ".cr3", ".nef", ".raf"}
 VIDEO_EXTS = {".mp4", ".mov", ".mts", ".m2ts", ".mod"}

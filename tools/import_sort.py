@@ -45,7 +45,7 @@ os.environ.setdefault("STATE_DIR", "/var/lib/card-ingest")
 
 from ingest import config, guard, scanner  # noqa: E402
 
-RAW_EXTS = {".arw", ".dng", ".cr2", ".cr3", ".nef", ".raf"}
+RAW_EXTS = {".arw", ".dng", ".rw2", ".pef", ".cr2", ".cr3", ".nef", ".raf"}
 PHOTO_EXTS = set(config.PHOTO_EXTS)
 VIDEO_EXTS = set(config.VIDEO_EXTS) | {".avi", ".m4v", ".mpg", ".mpeg", ".3gp", ".mkv", ".wmv", ".mxf"}
 # Edit and app sidecars that travel with a photo: DSC01234.xmp or DSC01234.ARW.xmp, etc.
