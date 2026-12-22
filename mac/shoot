@@ -1,105 +1,859 @@
-#!/bin/bash
-# shoot: take a shoot from the server to edit away from home, then send the edits back.
-#
-#   shoot list                 shoots waiting in the inbox
-#   shoot pull 2026-12-20      copy that day's shoot to this Mac (do this at home: it is big)
-#   shoot push 2026-12-20      send RapidRAW edits and exports back (small; fine over Tailscale)
-#
-# Works at home or away: it tries the home address first, then Tailscale.
-# push only adds and updates sidecars and exports. It never deletes anything on the server.
-#
-# Settings (environment variables, e.g. in ~/.zshrc):
-#   SHOOT_WORK      where pulled shoots go         (default ~/Pictures/shoots)
-#   SHOOT_ARCHIVE   archive root on the server     (default /srv/archive)
-#   SHOOT_HOME_HOST / SHOOT_TS_HOST  ssh names     (default macmini-2012 / macmini-2012-ts)
-set -euo pipefail
+#!/usr/bin/env python3
+"""shoot: take shoots from the server to edit away from home, then send the edits back.
 
-HOME_HOST="${SHOOT_HOME_HOST:-macmini-2012}"
-TS_HOST="${SHOOT_TS_HOST:-macmini-2012-ts}"
-ARCHIVE="${SHOOT_ARCHIVE:-/srv/archive}"
-WORK="${SHOOT_WORK:-$HOME/Pictures/shoots}"
+    shoot ui                             open the page (everything below, with buttons)
+    shoot list [--filed]                 shoots on the server, and what is on this Mac
+    shoot pull 2026-12-18 2026-12-19     copy days to this Mac and check them out
+    shoot pull 2026-12-18..2026-12-20    the same, for a range of days
+    shoot push 2026-12-18                send RapidRAW edits and exports back, check them in
+    shoot push --all                     every day on this Mac that has something to send
+    shoot remove 2026-12-18              delete this Mac's copy, once the server has everything
+    shoot release 2026-12-18             check a day in without sending anything
 
-die() { echo "shoot: $*" >&2; exit 1; }
+Edit in ~/Pictures/shoots/<day>/ and export into the exports folder inside it.
+Pull at home when you can: RAWs are large, and away from home they come
+through your home upload. Push is small and fine from anywhere.
 
-pick_host() {
-  local h
-  for h in "$HOME_HOST" "$TS_HOST"; do
-    if ssh -o ConnectTimeout=4 -o BatchMode=yes "$h" true 2>/dev/null; then
-      echo "$h"; return
-    fi
-  done
-  die "cannot reach the server at home ($HOME_HOST) or over Tailscale ($TS_HOST)"
-}
+It tries the home address first, then Tailscale. Every copy is checked by
+SHA-256. push never deletes anything on the server, and a newer edit on either
+side is never replaced by an older one.
 
-# Remote paths contain spaces ("2026-12-20 Copenhagen"). rsync 3.2.4 and newer
-# pass them safely; older versions (and macOS's built-in rsync) need escaping.
-remote_path() {
-  local v major minor patch
-  v="$(rsync --version 2>/dev/null | grep -oE 'version [0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d' ' -f2)"
-  IFS=. read -r major minor patch <<< "${v:-2.6.9}"
-  if [ "$major" -gt 3 ] || { [ "$major" -eq 3 ] && { [ "$minor" -gt 2 ] || { [ "$minor" -eq 2 ] && [ "$patch" -ge 4 ]; }; }; }; then
-    printf '%s' "$1"
-  else
-    printf '%s' "${1// /\\ }"
-  fi
-}
+An export whose name matches no photo in its day is held back, in case it was
+exported into the wrong day's folder. push --all-exports sends those too.
 
-# Find the server folder for a day, in the inbox or already filed in the archive.
-find_remote() {
-  local host="$1" day="$2" found count
-  local pattern='^[0-9]{4}-[0-9]{2}-[0-9]{2}[A-Za-z0-9 _-]*$'
-  [[ "$day" =~ $pattern ]] || die "give the shoot's date, like 2026-12-20 (letters, numbers, spaces and dashes only)"
-  found="$(ssh "$host" "find '$ARCHIVE/inbox' '$ARCHIVE/photos/originals' -mindepth 1 -maxdepth 2 -type d -name '$day*' 2>/dev/null" || true)"
-  count="$(printf '%s' "$found" | grep -c . || true)"
-  [ "$count" -eq 0 ] && die "no shoot for $day on the server"
-  [ "$count" -gt 1 ] && die "more than one shoot matches $day; use the full folder name:
-$found"
-  printf '%s' "$found"
-}
+Settings (environment variables, e.g. in ~/.zshrc):
+  SHOOT_WORK      where pulled shoots go         (default ~/Pictures/shoots)
+  SHOOT_ARCHIVE   archive root on the server     (default /srv/archive)
+  SHOOT_REPO      card-ingest on the server      (default /opt/stacks/card-ingest)
+  SHOOT_HOME_HOST / SHOOT_TS_HOST  ssh names     (default macmini-2012 / macmini-2012-ts)
+  SHOOT_PORT      port for the page              (default 8091)
 
-cmd="${1:-}"; day="${2:-}"
-case "$cmd" in
-  list)
-    host="$(pick_host)"
-    ssh "$host" "ls -1 '$ARCHIVE/inbox' 2>/dev/null" || true
-    ;;
+Run it from a checkout of the card-ingest repo (a symlink on your PATH is
+fine). Needs only the python3, ssh and rsync that come with macOS.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-  pull)
-    [ -n "$day" ] || die "usage: shoot pull 2026-12-20"
-    host="$(pick_host)"
-    [ "$host" = "$TS_HOST" ] && echo "Note: away from home, so this goes through your home upload speed. RAW files are large."
-    remote="$(find_remote "$host" "$day")"
-    name="$(basename "$remote")"
-    mkdir -p "$WORK/$name"
-    rsync -av --progress --partial "$host:$(remote_path "$remote")/" "$WORK/$name/"
-    echo
-    echo "Ready to edit: $WORK/$name"
-    echo "Export into $WORK/$name/exports/ so 'shoot push' sends the exports too."
-    ;;
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "app"))
+try:
+    from ingest import matching
+except ImportError:
+    sys.exit("shoot: run this from the card-ingest repo, or symlink it: ln -s <repo>/mac/shoot /usr/local/bin/shoot")
 
-  push)
-    [ -n "$day" ] || die "usage: shoot push 2026-12-20"
-    local_dir="$(find "$WORK" -mindepth 1 -maxdepth 1 -type d -name "$day*" | head -2)"
-    [ -n "$local_dir" ] || die "nothing for $day in $WORK"
-    [ "$(printf '%s\n' "$local_dir" | wc -l)" -eq 1 ] || die "more than one local folder matches $day"
-    host="$(pick_host)"
-    remote="$(find_remote "$host" "$day")"
-    # Edits: only sidecars, newer copies win, nothing is deleted.
-    rsync -av --update --exclude='exports/' --include='*/' --include='*.rrdata' --include='*.xmp' --exclude='*' \
-      "$local_dir/" "$host:$(remote_path "$remote")/"
-    if [ -d "$local_dir/exports" ]; then
-      year="${day:0:4}"
-      dest="$ARCHIVE/photos/exports/$year/$(basename "$remote")"
-      ssh "$host" "mkdir -p '$dest'"
-      rsync -av --progress --update "$local_dir/exports/" "$host:$(remote_path "$dest")/"
-    fi
-    echo
-    echo "Edits sent to $remote"
-    echo "Once you have checked them on the server you can delete $local_dir"
-    ;;
+HOME_HOST = os.environ.get("SHOOT_HOME_HOST", "macmini-2012")
+TS_HOST = os.environ.get("SHOOT_TS_HOST", "macmini-2012-ts")
+ARCHIVE = os.environ.get("SHOOT_ARCHIVE", "/srv/archive").rstrip("/")
+REPO = os.environ.get("SHOOT_REPO", "/opt/stacks/card-ingest").rstrip("/")
+WORK = Path(os.environ.get("SHOOT_WORK") or Path.home() / "Pictures" / "shoots").expanduser()
+PORT = int(os.environ.get("SHOOT_PORT", "8091"))
 
-  *)
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
-    exit 1
-    ;;
-esac
+META = ".shoot.json"
+SPARE = 5 * 10 ** 9                          # leave at least this much free on the Mac
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=15"]
+# Bytes per second, used until a real pull has been measured.
+GUESS_RATE = {"home": 30e6, "away": 4e6}
+# rsync exit codes that mean the connection broke, so trying again makes sense.
+DROPPED = {10, 12, 30, 35, 255}
+RETRY_WAIT = 10
+
+
+class ShootError(Exception):
+    pass
+
+
+class Stopped(ShootError):
+    pass
+
+
+# ---------------------------------------------------------------- the server
+
+class Server:
+    """Talks to tools/shoot_remote.py over SSH, at home or through Tailscale."""
+
+    def __init__(self):
+        self.host, self.checked = "", 0.0
+
+    def pick(self, fresh=False) -> str:
+        if self.host and not fresh and time.time() - self.checked < 60:
+            return self.host
+        for h in (HOME_HOST, TS_HOST):
+            r = subprocess.run(["ssh", *SSH_OPTS, h, "true"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0:
+                self.host, self.checked = h, time.time()
+                return h
+        self.host = ""
+        raise ShootError(f"Cannot reach the server at home ({HOME_HOST}) or over Tailscale ({TS_HOST})")
+
+    @property
+    def where(self) -> str:
+        return "away" if self.host == TS_HOST and TS_HOST != HOME_HOST else "home"
+
+    def _command(self, cmd: str) -> list:
+        remote = f"env ARCHIVE_DIR={shlex.quote(ARCHIVE)} python3 {shlex.quote(REPO + '/tools/shoot_remote.py')} {cmd}"
+        return ["ssh", *SSH_OPTS, self.pick(), remote]
+
+    def ask(self, cmd: str, **req) -> dict:
+        r = subprocess.run(self._command(cmd), input=json.dumps(req), capture_output=True, text=True)
+        if r.returncode:
+            self.checked = 0.0
+            raise ShootError(self._explain(r.stderr))
+        return json.loads(r.stdout)
+
+    def files(self, path: str, everything: bool, on_row=None) -> dict:
+        """{relative name: {size, mtime, sha256}} for a shoot and its exports."""
+        p = subprocess.Popen(self._command("files"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        p.stdin.write(json.dumps({"path": path, "hash": "all" if everything else "small"}))
+        p.stdin.close()
+        rows, ended = {}, False
+        try:
+            for line in p.stdout:
+                row = json.loads(line)
+                if "end" in row:
+                    ended = True
+                else:
+                    rows[row.pop("file")] = row
+                    if on_row:
+                        on_row(row["size"])
+            err = p.stderr.read()
+        finally:
+            if p.poll() is None and not ended:
+                p.terminate()
+            p.wait()
+            p.stdout.close()
+            p.stderr.close()
+        if p.returncode or not ended:
+            self.checked = 0.0
+            raise ShootError(self._explain(err))
+        return rows
+
+    @staticmethod
+    def _explain(err: str) -> str:
+        err = err.strip()
+        if "shoot_remote.py" in err and "No such file" in err:
+            return f"The server's card-ingest is too old: run git pull in {REPO} there"
+        return err.splitlines()[-1] if err else "The connection to the server was lost"
+
+
+# ---------------------------------------------------------------- this Mac
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(8 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def local_files(folder: Path) -> dict:
+    """{relative name: stat} for everything that is not hidden."""
+    found = {}
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for n in names:
+            if not n.startswith("."):
+                full = Path(root) / n
+                found[str(full.relative_to(folder))] = full.stat()
+    return found
+
+
+def is_small(rel: str) -> bool:
+    """Sidecars and exports: the files that travel back to the server."""
+    return rel.startswith("exports/") or ("/" not in rel and matching.is_sidecar(rel))
+
+
+def read_meta(folder: Path) -> dict:
+    try:
+        meta = json.loads((folder / META).read_text())
+        return meta if isinstance(meta, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_meta(folder: Path, meta: dict) -> None:
+    tmp = folder / (META + ".tmp")
+    tmp.write_text(json.dumps(meta))
+    os.replace(tmp, folder / META)
+
+
+def unsent(folder: Path) -> list:
+    """Edits and exports that changed since they last matched the server."""
+    sent = read_meta(folder).get("sent", {})
+    return sorted(r for r, st in local_files(folder).items()
+                  if is_small(r) and sent.get(r) != [st.st_mtime, st.st_size])
+
+
+def mark_sent(folder: Path, rels) -> None:
+    meta, now = read_meta(folder), local_files(folder)
+    meta["sent"] = {r: [now[r].st_mtime, now[r].st_size] for r in rels if r in now}
+    write_meta(folder, meta)
+
+
+def local_shoots() -> list:
+    if not WORK.is_dir():
+        return []
+    return [d for d in sorted(WORK.iterdir(), reverse=True)
+            if d.is_dir() and not d.is_symlink() and matching.DAY.match(d.name)]
+
+
+def free_space() -> int:
+    p = WORK
+    while not p.exists():
+        p = p.parent
+    return shutil.disk_usage(p).free
+
+
+def rates() -> dict:
+    try:
+        saved = json.loads((WORK / ".shoot-rates.json").read_text())
+    except (OSError, ValueError):
+        saved = {}
+    return {k: {"rate": saved.get(k) or GUESS_RATE[k], "measured": k in saved} for k in GUESS_RATE}
+
+
+def save_rate(where: str, rate: float) -> None:
+    saved = {k: v["rate"] for k, v in rates().items() if v["measured"]}
+    saved[where] = rate
+    (WORK / ".shoot-rates.json").write_text(json.dumps(saved))
+
+
+def gb(n: float) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{max(1, round(n / 1e6))} MB"
+
+
+def duration(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    return f"{minutes} min" if minutes < 90 else f"{minutes / 60:.1f} hours"
+
+
+# ---------------------------------------------------------------- the work
+
+class Job:
+    """Runs pulls and pushes one at a time and keeps the progress for the page."""
+
+    def __init__(self, say=None):
+        self.server = Server()
+        self.say = say or (lambda line: None)
+        self.lock = threading.Lock()
+        self.state = {"status": "idle"}
+        self.process = None
+        self.stopping = False
+
+    def update(self, **kw):
+        with self.lock:
+            self.state.update(kw)
+
+    def phase(self, text: str, total=0):
+        self.update(phase=text, bytes_done=0, bytes_total=total, phase_started=time.time())
+        self.say(text)
+
+    def add(self, n: int):
+        with self.lock:
+            self.state["bytes_done"] = self.state.get("bytes_done", 0) + n
+
+    def note(self, text: str):
+        with self.lock:
+            self.state.setdefault("notes", []).append(text)
+        self.say(text)
+
+    def check_stop(self):
+        if self.stopping:
+            raise Stopped("Stopped")
+
+    def stop(self):
+        self.stopping = True
+        p = self.process
+        if p and p.poll() is None:
+            p.terminate()
+
+    # -- rsync
+
+    def rsync(self, args: list, watch: Path = None) -> None:
+        """Run rsync, trying again when the connection drops. watch: a folder whose growth is the progress."""
+        cmd = ["rsync", "-rt", "--partial", "--timeout=120", "-e", "ssh " + " ".join(SSH_OPTS), *args]
+        for attempt in range(1, 6):
+            self.check_stop()
+            p = self.process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.PIPE, text=True)
+            err = []
+            reader = threading.Thread(target=lambda: err.append(p.stderr.read()), daemon=True)
+            reader.start()
+            while p.poll() is None:
+                if watch:
+                    self.update(bytes_done=tree_size(watch))
+                time.sleep(0.5 if watch else 0.05)
+            reader.join(5)
+            p.stderr.close()
+            self.check_stop()
+            if p.returncode == 0:
+                return
+            text = "".join(err).strip()
+            if p.returncode not in DROPPED or attempt == 5:
+                raise ShootError(f"rsync stopped with an error: {text.splitlines()[-1] if text else p.returncode}")
+            self.note(f"The connection dropped; trying again ({attempt} of 4)")
+            time.sleep(RETRY_WAIT)
+
+    def remote(self, path: str) -> str:
+        return f"{self.server.pick()}:{remote_path(path)}/"
+
+    # -- pull
+
+    def pull(self, shoots: list) -> None:
+        WORK.mkdir(parents=True, exist_ok=True)
+        need = sum(max(0, s["bytes"] - tree_size(WORK / s["folder"])) for s in shoots)
+        free = free_space()
+        if need + SPARE > free:
+            raise ShootError(f"Not enough space on this Mac: {gb(need)} to copy, {gb(free)} free, "
+                             f"and {gb(SPARE)} should stay free. Choose fewer days, or set SHOOT_WORK to another drive")
+        for s in shoots:
+            self._pull_one(s)
+
+    def _pull_one(self, s: dict) -> None:
+        folder, path = WORK / s["folder"], s["path"]
+        meta = read_meta(folder)
+        out = s.get("checked_out") or {}
+        if meta.get("path") not in (None, path) and out.get("id") != meta.get("id"):
+            raise ShootError(f"{folder} holds a different shoot ({meta['path']}). Push and remove that one first")
+        (folder / "exports").mkdir(parents=True, exist_ok=True)
+        meta.setdefault("id", uuid.uuid4().hex)
+        meta["path"] = path
+        write_meta(folder, meta)
+
+        # Checked out before copying, so the shoot cannot be filed halfway through.
+        new = self.server.ask("checkout", path=path, id=meta["id"], by=socket.gethostname().split(".")[0])["new"]
+        try:
+            before, started = tree_size(folder), time.time()
+            self.phase(f"Copying {s['folder']} to this Mac", s["bytes"])
+            source = self.remote(f"{ARCHIVE}/{path}")
+            for attempt in (1, 2):
+                # Photos first. Then edits and exports, where a newer copy on this Mac wins.
+                self.rsync(["--exclude=.*", "--exclude=/exports/", "--exclude=*.rrdata", "--exclude=*.xmp",
+                            source, f"{folder}/"], watch=folder)
+                self.rsync(["--update", "--exclude=.*", "--include=*.rrdata", "--include=*.xmp", "--exclude=*",
+                            source, f"{folder}/"])
+                if s["has_exports"]:
+                    self.rsync(["--update", "--exclude=.*",
+                                self.remote(f"{ARCHIVE}/photos/exports/{s['folder'][:4]}/{s['folder']}"),
+                                f"{folder}/exports/"])
+                took, copied = time.time() - started, tree_size(folder) - before
+                if attempt == 1 and copied > 200e6 and took > 5:
+                    save_rate(self.server.where, copied / took)
+                bad, same = self._compare(folder, path)
+                if not bad:
+                    break
+                if attempt == 2:
+                    raise ShootError(f"{len(bad)} file(s) in {s['folder']} do not match the server, e.g. {bad[0]}. "
+                                     "Pull it again")
+                self.note(f"{len(bad)} file(s) did not match; copying those again")
+                for rel in bad:
+                    if not is_small(rel):
+                        (folder / rel).unlink(missing_ok=True)
+        except BaseException:
+            if new:
+                try:
+                    self.server.ask("release", path=path)
+                except ShootError:
+                    self.note(f"{s['folder']} is still marked as checked out; pull it again, or release it")
+            raise
+        mark_sent(folder, same)
+        self.note(f"{s['folder']}: copied and checked. Edit in {folder}, export into {folder / 'exports'}")
+
+    def _compare(self, folder: Path, path: str) -> tuple:
+        """(names that are missing or wrong here, edits and exports identical on both sides)."""
+        here = local_files(folder)
+        self.phase(f"Checking {folder.name}", 2 * sum(st.st_size for st in here.values()))
+        there = self.server.files(path, everything=True, on_row=lambda n: (self.add(n), self.check_stop()))
+        bad, same = [], []
+        for rel, row in there.items():
+            self.check_stop()
+            st = here.get(rel)
+            if st is None:
+                bad.append(rel)
+                continue
+            if st.st_size == row["size"] and sha256(folder / rel) == row["sha256"]:
+                if is_small(rel):
+                    same.append(rel)
+            elif not (is_small(rel) and st.st_mtime > row["mtime"]):
+                bad.append(rel)              # a newer edit on this Mac is fine; anything else is not
+            self.add(st.st_size)
+        return bad, same
+
+    # -- push
+
+    def push(self, folders: list, all_exports=False) -> None:
+        problems = []
+        for folder in folders:
+            try:
+                self._push_one(folder, all_exports)
+            except Stopped:
+                raise
+            except ShootError as exc:
+                problems.append(f"{folder.name}: {exc}")
+        if problems:
+            raise ShootError("; ".join(problems))
+
+    def find_remote(self, folder: Path) -> dict:
+        """The shoot on the server that this folder came from, even if it was filed since."""
+        shoots = self.server.ask("status", filed=True, days=[folder.name[:10]])["shoots"]
+        meta = read_meta(folder)
+        for test in (lambda s: meta.get("id") and (s["checked_out"] or {}).get("id") == meta["id"],
+                     lambda s: s["path"] == meta.get("path"),
+                     lambda s: s["folder"] == folder.name,
+                     lambda s: True):
+            hits = [s for s in shoots if test(s)]
+            if len(hits) == 1:
+                return hits[0]
+            if hits:
+                raise ShootError("more than one shoot on the server matches: " + ", ".join(s["path"] for s in hits))
+        raise ShootError("not found on the server")
+
+    def _push_one(self, folder: Path, all_exports: bool) -> None:
+        self.phase(f"Comparing {folder.name} with the server")
+        shoot = self.find_remote(folder)
+        meta = read_meta(folder)
+        out = shoot["checked_out"]
+        if out and out["id"] != meta.get("id"):
+            raise ShootError(f"checked out to {out['by']}, not from this folder. Push it from there, "
+                             "or release it on the card page")
+        path, name = shoot["path"], shoot["folder"]
+        there = self.server.files(path, everything=False)
+        here = local_files(folder)
+        small = [r for r in here if is_small(r)]
+        differ = [r for r in small if r not in there or there[r]["size"] != here[r].st_size
+                  or there[r]["sha256"] != sha256(folder / r)]
+
+        # Hold back exports that belong to no photo of this day: probably exported into the wrong folder.
+        stems = {matching.stem(r) for r in set(there) | set(here)
+                 if "/" not in r and matching.ext(r) in matching.PHOTO_EXTS}
+        held = [] if all_exports else [r for r in differ if r.startswith("exports/")
+                                       and not matching.owner(os.path.basename(r), stems)]
+        send = [r for r in differ if r not in held]
+        edits = [r for r in send if not r.startswith("exports/")]
+        exports = [r for r in send if r.startswith("exports/")]
+
+        self.phase(f"Sending {len(edits)} edits and {len(exports)} exports from {folder.name}",
+                   sum(here[r].st_size for r in send))
+        if edits:
+            self.rsync(["--update", "--exclude=.*", "--include=*.rrdata", "--include=*.xmp", "--exclude=*",
+                        f"{folder}/", self.remote(f"{ARCHIVE}/{path}")])
+        if exports:
+            target = self.server.ask("mkexports", path=path)["path"]
+            skip = ["--exclude=/" + re.sub(r"([*?\[\]\\])", r"\\\1", r[len("exports/"):]) for r in held]
+            self.rsync(["--update", "--exclude=.*", *skip, f"{folder}/exports/", self.remote(target)])
+
+        self.phase(f"Checking {folder.name} on the server")
+        after = self.server.files(path, everything=False) if send else there
+        wrong, newer, same = [], [], []
+        for r in small:
+            if r in held:
+                continue
+            row = after.get(r)
+            if row and row["sha256"] == sha256(folder / r):
+                same.append(r)
+            elif row and row["mtime"] > (folder / r).stat().st_mtime:
+                newer.append(r)
+            else:
+                wrong.append(r)
+        mark_sent(folder, same + newer)
+        if wrong:
+            raise ShootError(f"{len(wrong)} file(s) did not arrive intact, e.g. {wrong[0]}. Push again")
+        if newer:
+            self.note(f"{folder.name}: the server had a newer version of {len(newer)} file(s), so those were "
+                      f"not replaced: {', '.join(newer[:5])}{' …' if len(newer) > 5 else ''}")
+        if exports:
+            note = self.server.ask("scan")["note"]
+            if note:
+                self.note(note)
+        if held:
+            raise ShootError(f"{len(held)} export(s) match no photo from this day and were held back, e.g. "
+                             f"{held[0][len('exports/'):]}. Move them to the right day's exports folder, or send them "
+                             "anyway. Everything else was sent, and the day stays checked out")
+        self.server.ask("release", path=path)
+        self.note(f"{name}: {len(edits)} edits and {len(exports)} exports sent and checked. "
+                  "The day is checked in on the server")
+
+    # -- tidy up
+
+    def remove(self, folder: Path) -> None:
+        """Delete this Mac's copy, only if every single file in it is safe on the server."""
+        self.phase(f"Checking that the server has everything in {folder.name}")
+        if folder.parent != WORK or folder.is_symlink() or not matching.DAY.match(folder.name):
+            raise ShootError(f"{folder} is not a shoot folder")
+        shoot = self.find_remote(folder)
+        there = self.server.files(shoot["path"], everything=False)
+        missing = []
+        for rel, st in local_files(folder).items():
+            row = there.get(rel)
+            if is_small(rel):
+                ok = row and (row["sha256"] == sha256(folder / rel) or row["mtime"] > st.st_mtime)
+            else:
+                ok = row and row["size"] == st.st_size
+            if not ok:
+                missing.append(rel)
+        if missing:
+            raise ShootError(f"{folder.name} was not removed: {len(missing)} file(s) are not on the server, "
+                             f"e.g. {missing[0]}. Push first")
+        out = shoot["checked_out"]
+        if out and out["id"] == read_meta(folder).get("id"):
+            self.server.ask("release", path=shoot["path"])
+        shutil.rmtree(folder)
+        self.note(f"{folder.name}: removed from this Mac. The server has everything")
+
+    # -- running one
+
+    def run(self, title: str, fn) -> bool:
+        with self.lock:
+            if self.state.get("status") == "running":
+                raise ShootError("Something is already running")
+            self.state = {"status": "running", "title": title, "phase": "Starting", "notes": [], "error": "",
+                          "bytes_done": 0, "bytes_total": 0, "phase_started": time.time()}
+        self.stopping = False
+        awake = None
+        try:
+            WORK.mkdir(parents=True, exist_ok=True)
+            with open(WORK / ".shoot.lock", "w") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    raise ShootError("Another shoot command is running on this Mac")
+                if shutil.which("caffeinate"):   # keep the Mac awake for long pulls
+                    awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+                self.server.pick(fresh=True)
+                fn()
+            self.update(status="done", finished=time.time())
+            return True
+        except Exception as exc:
+            self.update(status="error", error=str(exc) or type(exc).__name__, finished=time.time())
+            return False
+        finally:
+            if awake:
+                awake.terminate()
+
+
+def tree_size(folder: Path) -> int:
+    total = 0
+    for root, _, names in os.walk(folder):
+        for n in names:
+            try:
+                total += os.lstat(os.path.join(root, n)).st_size
+            except OSError:
+                pass                             # rsync renamed it just now
+    return total
+
+
+_escape = None
+
+
+def remote_path(path: str) -> str:
+    """Remote paths contain spaces. rsync 3.2.4 and newer pass them safely; older
+    versions, and the rsync that comes with macOS, need them escaped."""
+    global _escape
+    if _escape is None:
+        out = subprocess.run(["rsync", "--version"], capture_output=True, text=True).stdout
+        m = re.search(r"version (\d+)\.(\d+)\.(\d+)", out)
+        _escape = tuple(map(int, m.groups())) < (3, 2, 4) if m else True
+    return path.replace(" ", "\\ ") if _escape else path
+
+
+# ---------------------------------------------------------------- choosing days
+
+def expand(args: list) -> list:
+    """2026-12-18..2026-12-20 becomes three days; anything else must be a day or a folder name."""
+    result = []
+    for a in args:
+        first, dots, last = a.partition("..")
+        try:
+            if dots:
+                d, end = date.fromisoformat(first), date.fromisoformat(last)
+                if not 0 <= (end - d).days <= 366:
+                    raise ValueError
+                while d <= end:
+                    result.append((d.isoformat(), True))
+                    d += timedelta(days=1)
+                continue
+            date.fromisoformat(a[:10])
+            if not matching.DAY.match(a):
+                raise ValueError
+        except ValueError:
+            raise ShootError(f"{a!r} is not a day. Use 2026-12-20, or 2026-12-18..2026-12-20 for a range")
+        result.append((a, False))
+    return list(dict(result).items())
+
+
+def choose_remote(server: Server, args: list) -> list:
+    wanted = expand(args)
+    shoots = server.ask("status", filed=True, days=sorted({a[:10] for a, _ in wanted}))["shoots"]
+    chosen = []
+    for a, from_range in wanted:
+        hits = [s for s in shoots if s["folder"] == a or (len(a) == 10 and s["day"] == a)]
+        hits = [s for s in hits if s["path"].startswith("inbox/")] or hits
+        if len(hits) > 1:
+            raise ShootError(f"{a} matches {len(hits)} shoots; use the full name in quotes: "
+                             + ", ".join(repr(s["folder"]) for s in hits))
+        if not hits and not from_range:
+            raise ShootError(f"No shoot for {a} on the server")
+        chosen += hits
+    if not chosen:
+        raise ShootError("No shoots in that range on the server")
+    return chosen
+
+
+def choose_local(args: list) -> list:
+    chosen = []
+    for a, from_range in expand(args):
+        hits = [d for d in local_shoots() if d.name == a or (len(a) == 10 and d.name[:10] == a)]
+        if not hits and not from_range:
+            raise ShootError(f"Nothing for {a} in {WORK}")
+        chosen += hits
+    if not chosen:
+        raise ShootError(f"Nothing for those days in {WORK}")
+    return chosen
+
+
+def merged(server_shoots: list) -> list:
+    """Server shoots plus what is on this Mac, one row each."""
+    rows = [dict(s, local=None) for s in server_shoots]
+    for folder in local_shoots():
+        meta = read_meta(folder)
+        info = {"folder": folder.name, "unsent": len(unsent(folder)), "bytes": tree_size(folder)}
+        row = next((r for r in rows if meta.get("id") and (r["checked_out"] or {}).get("id") == meta["id"]), None) \
+            or next((r for r in rows if r["path"] == meta.get("path")), None) \
+            or next((r for r in rows if not meta and r["folder"] == folder.name), None)
+        if row and not row["local"]:
+            row["local"] = info
+            row["mine"] = bool(row["checked_out"] and row["checked_out"]["id"] == meta.get("id"))
+        else:
+            m = matching.DAY.match(folder.name)
+            rows.append({"path": "", "folder": folder.name, "day": folder.name[:10], "name": m.group(4) or "",
+                         "checked_out": None, "local": info})
+    return sorted(rows, key=lambda r: r["folder"], reverse=True)
+
+
+# ---------------------------------------------------------------- the page
+
+class Page:
+    """State behind `shoot ui`. The server is asked when the page opens, on Refresh and after each job."""
+
+    def __init__(self):
+        self.job = Job()
+        self.token = secrets.token_urlsafe(24)
+        self.lock = threading.Lock()
+        self.shoots, self.error, self.loading, self.filed = [], "", False, False
+
+    def refresh(self, filed=None):
+        with self.lock:
+            if filed is not None:
+                self.filed = filed
+            if self.loading:
+                return
+            self.loading = True
+        threading.Thread(target=self._load, daemon=True).start()
+
+    def _load(self):
+        shoots, error, asked = [], "", self.filed
+        try:
+            self.job.server.pick(fresh=True)
+            shoots = self.job.server.ask("status", filed=asked)["shoots"]
+            if not asked:
+                # Filed shoots that are on this Mac belong in the list too.
+                days = sorted({d.name[:10] for d in local_shoots()})
+                if days:
+                    known = {s["path"] for s in shoots}
+                    metas = [read_meta(d) for d in local_shoots()]
+                    ids, paths = {m.get("id") for m in metas}, {m.get("path") for m in metas}
+                    more = self.job.server.ask("status", filed=True, days=days)["shoots"]
+                    shoots += [s for s in more if s["path"] not in known
+                               and (s["path"] in paths or (s["checked_out"] or {}).get("id") in ids)]
+        except Exception as exc:
+            error = str(exc)
+        with self.lock:
+            self.shoots, self.error, self.loading = shoots, error, False
+            again = self.filed != asked
+        if again:
+            self.refresh()
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            shoots, error, loading, filed = self.shoots, self.error, self.loading, self.filed
+        with self.job.lock:
+            job = dict(self.job.state)
+        where = self.job.server.where
+        return {"shoots": merged(shoots), "error": error, "loading": loading, "filed": filed, "job": job,
+                "connected": bool(self.job.server.host) and not error, "where": where, "rate": rates()[where],
+                "work": str(WORK), "free": free_space(), "spare": SPARE}
+
+    def start(self, action: str, body: dict):
+        if action == "pull":
+            with self.lock:
+                picked = [s for s in self.shoots if s["path"] in body.get("paths", [])]
+            title, fn = "Pull", lambda: self.job.pull(picked)
+        else:
+            picked = [d for d in local_shoots() if d.name in body.get("folders", [])]
+            if action == "push":
+                title, fn = "Push", lambda: self.job.push(picked, bool(body.get("all_exports")))
+            else:
+                title, fn = "Remove", lambda: [self.job.remove(d) for d in picked]
+        if not picked:
+            raise ShootError("Nothing selected")
+        if self.job.state.get("status") == "running":
+            raise ShootError("Something is already running")
+
+        def work():
+            self.job.run(title, fn)
+            self.refresh()
+        threading.Thread(target=work, daemon=True).start()
+
+
+def make_handler(page: Page, port: int):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _allowed(self) -> bool:
+            # Only this page: the right host name, and the token from the address it was opened with.
+            return (self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+                    and secrets.compare_digest(self.headers.get("X-Shoot") or "", page.token))
+
+        def do_GET(self):
+            if self.path == "/":
+                # The page itself holds nothing private; the token stays in the address after #.
+                return self._send(200, (HERE / "shoot.html").read_bytes(), "text/html; charset=utf-8")
+            if self.path == "/api/state" and self._allowed():
+                return self._send(200, page.snapshot())
+            self._send(404 if self.path != "/api/state" else 403, {"error": "Open the page with: shoot ui"})
+
+        def do_POST(self):
+            if not self._allowed():
+                return self._send(403, {"error": "Open the page with: shoot ui"})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                action = self.path[len("/api/"):]
+                if action in ("pull", "push", "remove"):
+                    page.start(action, body)
+                elif action == "stop":
+                    page.job.stop()
+                elif action == "refresh":
+                    page.refresh(body.get("filed"))
+                else:
+                    return self._send(404, {"error": "Not found"})
+            except (ShootError, ValueError) as exc:
+                return self._send(409, {"error": str(exc)})
+            self._send(200, {"ok": True})
+    return Handler
+
+
+def ui() -> None:
+    page = Page()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), make_handler(page, PORT))
+    except OSError:
+        raise ShootError(f"Port {PORT} is in use. Is shoot ui already open in another window?")
+    page.refresh()
+    url = f"http://127.0.0.1:{PORT}/#{page.token}"
+    print(f"shoot is at {url}\nLeave this window open. Ctrl-C stops it.", flush=True)
+    if not os.environ.get("SHOOT_NO_BROWSER"):
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        page.job.stop()
+        print()
+
+
+# ---------------------------------------------------------------- the command line
+
+def print_list(job: Job, filed: bool) -> None:
+    for r in merged(job.server.ask("status", filed=filed)["shoots"]):
+        out, local = r["checked_out"], r["local"]
+        where = "on this Mac" if local else (f"checked out to {out['by']}" if out else "")
+        if local and local["unsent"]:
+            where += f", {local['unsent']} file(s) to push"
+        counts = f"{r['photos']:5} photos {r['edited']:4} edited {r['exported']:4} exported  {gb(r['bytes']):>9}" \
+            if r["path"] else " " * 53
+        print(f"{r['folder']:<30} {counts}  {where}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="shoot", description=__doc__, usage=argparse.SUPPRESS,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["ui", "list", "pull", "push", "remove", "release"], help=argparse.SUPPRESS)
+    ap.add_argument("days", nargs="*", help=argparse.SUPPRESS)
+    for flag in ("--filed", "--all", "--all-exports"):
+        ap.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
+    if not (sys.argv[1:] if argv is None else argv):
+        ap.print_help()
+        return 1
+    a = ap.parse_args(argv)
+    job = Job(say=lambda line: print(line, flush=True))
+    try:
+        if a.command == "ui":
+            ui()
+            return 0
+        if a.command == "list":
+            print_list(job, a.filed)
+            return 0
+        if not a.days and not (a.command == "push" and a.all):
+            raise ShootError(f"Which day? For example: shoot {a.command} 2026-12-20")
+        if a.command == "pull":
+            shoots = choose_remote(job.server, a.days)
+            total, r = sum(s["bytes"] for s in shoots), rates()[job.server.where]
+            print(f"{len(shoots)} shoot(s), {gb(total)}, about {duration(total / r['rate'])} "
+                  + ("through your home upload" if job.server.where == "away" else "at home")
+                  + ("" if r["measured"] else " (a guess until the first pull)"))
+            ok = job.run("Pull", lambda: job.pull(shoots))
+        elif a.command == "push":
+            folders = [d for d in local_shoots() if unsent(d)] if a.all else choose_local(a.days)
+            if not folders:
+                print("Nothing to push.")
+                return 0
+            ok = job.run("Push", lambda: job.push(folders, a.all_exports))
+        elif a.command == "remove":
+            folders = choose_local(a.days)
+            ok = job.run("Remove", lambda: [job.remove(d) for d in folders])
+        else:
+            for s in choose_remote(job.server, a.days):
+                done = job.server.ask("release", path=s["path"])["released"]
+                print(f"{s['folder']}: {'released' if done else 'was not checked out'}")
+            return 0
+        if not ok:
+            print(f"shoot: {job.state['error']}", file=sys.stderr)
+        return 0 if ok else 1
+    except ShootError as exc:
+        print(f"shoot: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopped. Run the same command again to continue.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

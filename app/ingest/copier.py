@@ -175,4 +175,4 @@ def trigger_immich_scan() -> str:
         with urllib.request.urlopen(req, timeout=15):
             return ""
     except Exception as exc:
-        return f"Videos were copied, but Immich could not be asked to rescan ({exc}). Run a scan in Immich."
+        return f"The files are in the archive, but Immich could not be asked to rescan ({exc}). Run a scan in Immich."

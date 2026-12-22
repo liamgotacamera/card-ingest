@@ -50,6 +50,7 @@
     border: 1px solid var(--accent); background: transparent; color: var(--accent);
   }
   button.primary { background: var(--accent); color: var(--accent-ink); }
+  button.link { border: 0; padding: 0; font-size: inherit; text-decoration: underline; }
   button:disabled { opacity: .45; cursor: default; }
   button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
   input[type=text] {
@@ -102,8 +103,9 @@ const $ = (id) => document.getElementById(id);
 const typed = {};          // shoot names being typed, kept across refreshes
 let lastInbox = "";
 let busy = false;
-let flash = null;
-let archiveProblem = "";   // set when the 8TB drive is not mounted          // { msg, until } for errors from button clicks
+let releasing = "";        // folder whose Release button is waiting for confirmation
+let flash = null;          // { msg, until } for errors from button clicks
+let archiveProblem = "";   // set when the 8TB drive is not mounted
 
 function gb(bytes) {
   if (bytes == null) return "?";
@@ -199,8 +201,17 @@ function renderCard(card, job) {
   showErrors(job.errors || []);
 }
 
+function checkoutNote(s) {
+  if (!s.checked_out) return "";
+  const since = new Date(s.checked_out.since * 1000).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const text = '<div class="meta wait">Checked out to ' + esc(s.checked_out.by) + " since " + esc(since) + ". ";
+  if (releasing !== s.folder) return text + '<button class="link" data-release="' + esc(s.folder) + '">Release</button></div>';
+  return text + "</div>" + '<div class="meta">Release only if you are not editing it there. Edits on that Mac stay there and can still be pushed later. ' +
+    '<button class="link" data-release-yes="' + esc(s.folder) + '">Release it</button> <button class="link" data-release-no="1">Cancel</button></div>';
+}
+
 function renderInbox(list) {
-  const json = JSON.stringify(list) + archiveProblem;
+  const json = JSON.stringify(list) + archiveProblem + releasing;
   if (json === lastInbox) return;
   lastInbox = json;
   if (list.length === 0) {
@@ -211,10 +222,10 @@ function renderInbox(list) {
     const name = typed[s.folder] ?? s.name;
     const backup = s.backed_up ? '<span class="ok">In the off-site backup</span>' : '<span class="wait">Waiting for tonight’s backup</span>';
     return '<div class="row"><div class="day"><strong>' + prettyDay(s.day) + "</strong><span>" +
-      plural(s.photos, "photo") + ", " + s.edited + " edited</span></div>" +
+      plural(s.photos, "photo") + ", " + s.edited + " edited, " + s.exported + " exported</span></div>" +
       '<div><input type="text" data-folder="' + esc(s.folder) + '" placeholder="Shoot name, e.g. Copenhagen" value="' + esc(name) + '" aria-label="Shoot name for ' + esc(s.day) + '">' +
-      '<div class="meta">' + gb(s.bytes) + ". " + backup + "</div></div>" +
-      '<div><button data-file="' + esc(s.folder) + '"' + (archiveProblem ? " disabled" : "") + '>File to archive</button></div></div>';
+      '<div class="meta">' + gb(s.bytes) + ". " + backup + "</div>" + checkoutNote(s) + "</div>" +
+      '<div><button data-file="' + esc(s.folder) + '"' + (archiveProblem || s.checked_out ? " disabled" : "") + '>File to archive</button></div></div>';
   }).join("");
 }
 
@@ -249,6 +260,13 @@ $("inbox").addEventListener("input", (e) => {
   if (e.target.dataset.folder) typed[e.target.dataset.folder] = e.target.value;
 });
 $("inbox").addEventListener("click", (e) => {
+  const { release, releaseYes, releaseNo } = e.target.dataset;
+  if (release || releaseNo) { releasing = release || ""; refresh(); return; }
+  if (releaseYes) {
+    releasing = "";
+    act(() => post("/api/release", { folder: releaseYes }));
+    return;
+  }
   const folder = e.target.dataset.file;
   if (!folder) return;
   const input = document.querySelector('input[data-folder="' + CSS.escape(folder) + '"]');

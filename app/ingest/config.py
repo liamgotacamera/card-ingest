@@ -2,6 +2,8 @@
 import os
 from pathlib import Path
 
+from . import matching
+
 
 def _flag(name: str, default: str) -> bool:
     return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
@@ -20,6 +22,7 @@ ARCHIVE_DIR = Path(os.environ.get("ARCHIVE_DIR", "/archive"))
 ARCHIVE_REQUIRE_DRIVE = _flag("ARCHIVE_REQUIRE_DRIVE", "1")
 INBOX_DIR = ARCHIVE_DIR / "inbox"
 PHOTO_ORIGINALS = ARCHIVE_DIR / "photos" / "originals"
+PHOTO_EXPORTS = ARCHIVE_DIR / "photos" / "exports"
 VIDEO_ORIGINALS = ARCHIVE_DIR / "video" / "originals"
 
 # Small persistent state: the copy log database and the eject request file.
@@ -44,5 +47,5 @@ CAMERA_NAMES = {
     "ILCE-6500": "A6500",
 }
 
-PHOTO_EXTS = {".arw", ".dng", ".rw2", ".pef", ".jpg", ".jpeg", ".hif", ".heic", ".cr2", ".cr3", ".nef", ".raf"}
+PHOTO_EXTS = matching.PHOTO_EXTS
 VIDEO_EXTS = {".mp4", ".mov", ".mts", ".m2ts", ".mod"}

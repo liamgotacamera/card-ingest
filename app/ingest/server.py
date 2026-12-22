@@ -6,6 +6,7 @@ POST /api/rescan        read the card again
 POST /api/copy          copy everything not yet copied
 POST /api/eject         unmount the card (done by the host, see host/)
 POST /api/file          {"folder": "2026-12-20", "name": "Copenhagen"}
+POST /api/release       {"folder": "2026-12-20"}  forget that a shoot is checked out
 """
 import json
 import os
@@ -16,7 +17,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, copier, db, guard, inbox, scanner
+from . import config, copier, db, guard, inbox, scanner, shoots
 
 STATIC = Path(__file__).parent / "static"
 
@@ -126,6 +127,12 @@ CARD = Card()
 JOB = copier.CopyJob()
 
 
+def rescan_immich():
+    note = copier.trigger_immich_scan()
+    if note:
+        print(note, flush=True)
+
+
 def state() -> dict:
     try:
         free = shutil.disk_usage(config.ARCHIVE_DIR).free
@@ -219,7 +226,17 @@ class Handler(BaseHTTPRequestHandler):
                 target = inbox.file_shoot(body.get("folder", ""), body.get("name", ""))
             except (inbox.FileError, OSError) as exc:
                 return self._json(409, {"error": str(exc)})
+            if shoots.exports_dir(Path(target).name).is_dir():
+                # Its exports may have moved to the shoot's new name.
+                threading.Thread(target=rescan_immich, daemon=True).start()
             return self._json(200, {"ok": True, "path": target})
+
+        if self.path == "/api/release":
+            try:
+                inbox.release(body.get("folder", ""))
+            except (inbox.FileError, OSError) as exc:
+                return self._json(409, {"error": str(exc)})
+            return self._json(200, {"ok": True})
 
         return self._json(404, {"error": "Not found"})
 

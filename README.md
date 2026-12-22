@@ -33,7 +33,7 @@ On the Mac mini:
 
 ```bash
 sudo apt install libimage-exiftool-perl          # for the fake card and the tests
-python3 -m unittest discover -s tests            # 15 tests
+python3 -m unittest discover -s tests            # needs rsync too
 dev/make-fake-card.sh /tmp/fake-card             # or: dev/make-fake-card.sh /tmp/fake-card /srv/media-test
 sudo mkdir -p /media/ingest /var/lib/card-ingest && sudo chown $USER /var/lib/card-ingest
 cp .env.example .env                             # set ARCHIVE_DIR=/srv/archive-test for now
@@ -65,16 +65,33 @@ The rule matches only that reader's IDs, so it never touches the 8TB drive or th
 
 ## Editing
 
-**At home:** connect to the Samba share in Finder, open `inbox` in RapidRAW, and pin it. Use the Unedited filter to see what's left. Export into `photos/exports/YEAR/<shoot>/`.
+**At home:** connect to the Samba share in Finder, open `inbox` in RapidRAW, and pin it. Use the Unedited filter to see what's left. Export into `photos/exports/YEAR/<the inbox folder's name>/`, for example `photos/exports/2026/2026-12-20/`. **File to archive** gives the exports the shoot's name along with the originals.
 
-**Away from home:** before leaving, pull the shoot to the MacBook. When you're done, push the edits back. Edits and exports are small, so pushing over Tailscale is fine.
+**Away from home:** check the days out to the MacBook, edit there, and push the edits back.
 
 ```bash
-mac/shoot pull 2026-12-20     # at home: copies the shoot to ~/Pictures/shoots (or SHOOT_WORK, e.g. a T7)
-mac/shoot push 2026-12-20     # anywhere: sends .rrdata/.xmp sidecars and exports/ back
+ln -s "$PWD/mac/shoot" /usr/local/bin/shoot   # once, from the MacBook's checkout of this repo (sudo if asked)
+shoot ui                                      # the page: tick days, Pull, Push
 ```
 
-`push` only adds and updates files. It never deletes anything on the server. It also finds the shoot after it has been filed. Copy `mac/shoot` to `/usr/local/bin` or add `mac/` to your PATH.
+The same from the command line:
+
+```bash
+shoot list                                    # what is on the server and on this Mac
+shoot pull 2026-12-18..2026-12-20             # or single days, separated by spaces
+shoot push 2026-12-18                         # or: shoot push --all
+shoot remove 2026-12-18                       # frees the space, once the server has every file
+```
+
+Pulled days are in `~/Pictures/shoots/<day>/` (or `SHOOT_WORK`). Export into the `exports` folder inside the day. Keep the original file name at the start of each export: that is how exports are counted and matched to their RAW, so `..._DSC01234.jpg` and `..._DSC01234-bw.jpg` both belong to `..._DSC01234.ARW`.
+
+- **A pulled day is checked out.** The card page shows who has it, and won't file it until it is pushed. If a checkout is stale, use Release there.
+- **Every copy is checked by SHA-256,** in both directions. A dropped connection is retried, and running the same pull again continues it.
+- **Nothing on the server is deleted.** Push sends only sidecars and exports, and a newer edit on either side is kept.
+- **Misplaced exports are held back.** An export that matches no photo in its day is reported and not sent, in case it was exported into the wrong day.
+- **Immich is asked to rescan** after a push with exports, using the key in the server's `.env`.
+
+Exports that were made before filing also renamed them can still have a date-only folder. On the server, `tools/shoot_remote.py exports-check` lists them, and `--apply` renames them. Immich sees renamed files as new ones, so file a shoot before adding its photos to albums or favourites.
 
 ## Importing old drives (T7s, SanDisk)
 
@@ -91,11 +108,15 @@ It files RAWs and camera JPGs into `photos/originals`, edited JPGs into `photos/
 ## Updating
 
 ```bash
-cd /opt/stacks/card-ingest && git pull && docker compose up -d --build
+cd /opt/stacks/card-ingest && git pull
+python3 -m unittest discover -s tests && docker compose up -d --build
 ```
+
+Do it while no copy is running, because it restarts the page. `mac/shoot` uses `tools/shoot_remote.py` from the server's checkout, so update both sides together.
 
 ## Not done yet
 
+- Copying a card straight to the MacBook while travelling, with the same file names.
 - Thumbnails on the card page. Sony RAWs carry an embedded JPEG that exiftool can extract.
 - Converting Canon `.MOD` files automatically (convertCanonFiles.py).
 - A Home Assistant notification when a copy finishes.

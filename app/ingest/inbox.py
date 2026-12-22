@@ -3,15 +3,16 @@
 "File to archive" moves a shoot from inbox/2026-12-20 to
 photos/originals/2026/2026-12-20 Name. Both are on the same drive, so it is
 an instant rename, and RapidRAW's .rrdata sidecars move along with the photos.
+Its exports get the same name: photos/exports/2026/2026-12-20 becomes
+photos/exports/2026/2026-12-20 Name. A shoot that is checked out to the
+MacBook is not filed until its edits are back.
 """
 import os
-import re
 from pathlib import Path
 
-from . import config, guard
+from . import config, guard, matching, shoots
 
-DAY = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?: (.+))?$")
-SIDECAR_EXTS = (".rrdata", ".xmp")
+DAY = matching.DAY
 
 
 class FileError(Exception):
@@ -26,41 +27,69 @@ def _backup_time():
 
 
 def list_inbox() -> list:
-    shoots = []
+    result = []
     if not config.INBOX_DIR.is_dir():
-        return shoots
+        return result
     backup = _backup_time()
     for entry in sorted(config.INBOX_DIR.iterdir(), reverse=True):
-        m = DAY.match(entry.name)
-        if not entry.is_dir() or not m:
+        if not entry.is_dir() or not DAY.match(entry.name):
             continue
-        photos = raws = edited = size = 0
-        newest = 0.0
-        for f in entry.iterdir():
-            if f.name.startswith(".") or not f.is_file():
-                continue
-            low = f.name.lower()
-            st = f.stat()
-            size += st.st_size
-            newest = max(newest, st.st_ctime)
-            ext = os.path.splitext(low)[1]
-            if ext in config.PHOTO_EXTS:
-                photos += 1
-                raws += ext in (".arw", ".dng", ".rw2", ".pef", ".cr2", ".cr3", ".nef", ".raf")
-            elif low.endswith(".rrdata"):
-                edited += 1
-        shoots.append({
-            "folder": entry.name,
-            "day": entry.name[:10],
-            "name": m.group(4) or "",
-            "photos": photos,
-            "raws": raws,
-            "edited": edited,
-            "bytes": size,
-            # Off-site once the last successful backup ran after the newest file arrived.
-            "backed_up": bool(backup and newest and backup > newest),
-        })
-    return shoots
+        info = shoots.summary(entry)
+        newest = info.pop("newest")
+        # Off-site once the last successful backup ran after the newest file arrived.
+        info["backed_up"] = bool(backup and newest and backup > newest)
+        result.append(info)
+    return result
+
+
+def _inbox_folder(folder: str) -> Path:
+    src = config.INBOX_DIR / (folder or "")
+    if not DAY.match(folder or "") or src.parent != config.INBOX_DIR or not src.is_dir():
+        raise FileError(f"No inbox folder called {folder!r}")
+    return src
+
+
+def release(folder: str) -> None:
+    """Forget that a shoot is checked out. Edits on the MacBook can still be pushed later."""
+    problem = guard.archive_problem()
+    if problem:
+        raise FileError(problem)
+    shoots.release(_inbox_folder(folder))
+
+
+def _plan_exports(src: Path, target: Path) -> list:
+    """(from, to) moves that put this shoot's exports under the filed name.
+
+    Exports made before filing sit in a folder named like the inbox folder.
+    If another shoot from the same day shares that folder, only the exports
+    whose names match this shoot's photos are taken.
+    """
+    old, new = shoots.exports_dir(src.name), shoots.exports_dir(target.name)
+    if old == new or not old.is_dir():
+        return []
+    entries = [e for e in sorted(old.iterdir()) if not e.name.startswith(".")]
+    if (target.parent / src.name).is_dir():
+        stems = {matching.stem(f.name) for f in src.iterdir() if matching.ext(f.name) in config.PHOTO_EXTS}
+        entries = [e for e in entries if e.is_file() and matching.owner(e.name, stems)]
+    moves = [(e, new / e.name) for e in entries]
+    clashes = [to.name for _, to in moves if to.exists()]
+    if clashes:
+        raise FileError(f"The exports folder {new.name} already has {len(clashes)} item(s) with the same names, "
+                        f"e.g. {clashes[0]}. Nothing was moved")
+    return moves
+
+
+def _move_exports(moves: list) -> None:
+    if not moves:
+        return
+    old, new = moves[0][0].parent, moves[0][1].parent
+    new.mkdir(parents=True, exist_ok=True)
+    for a, b in moves:
+        os.rename(a, b)
+    # Finder may leave a .DS_Store behind; the folder is removed only if nothing else is left.
+    (old / ".DS_Store").unlink(missing_ok=True)
+    if not any(old.iterdir()):
+        old.rmdir()
 
 
 def clean_name(name: str) -> str:
@@ -77,10 +106,11 @@ def file_shoot(folder: str, name: str) -> str:
     problem = guard.archive_problem()
     if problem:
         raise FileError(problem)
-    m = DAY.match(folder or "")
-    src = config.INBOX_DIR / (folder or "")
-    if not m or src.parent != config.INBOX_DIR or not src.is_dir():
-        raise FileError(f"No inbox folder called {folder!r}")
+    src = _inbox_folder(folder)
+    out = shoots.checkout_info(src)
+    if out:
+        raise FileError(f"{folder} is checked out to {out['by']}. Push the edits first, or release it")
+    m = DAY.match(folder)
     name = clean_name(name) if name else (m.group(4) or "")
     day = folder[:10]
     year_dir = config.PHOTO_ORIGINALS / m.group(1)
@@ -95,8 +125,10 @@ def file_shoot(folder: str, name: str) -> str:
     else:
         target = year_dir / (f"{day} {name}" if name else day)
 
+    exports = _plan_exports(src, target)
     if not target.exists():
         os.rename(src, target)
+        _move_exports(exports)
         return str(target)
 
     # Merge file by file, never overwriting anything.
@@ -106,4 +138,5 @@ def file_shoot(folder: str, name: str) -> str:
     for f in src.iterdir():
         os.rename(f, target / f.name)
     src.rmdir()
+    _move_exports(exports)
     return str(target)

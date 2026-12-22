@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shoots</title>
+<style>
+  :root {
+    --table: #e6ebee;      /* light-table grey */
+    --sheet: #f8fafb;
+    --ink: #1c2227;
+    --muted: #5d6971;
+    --rule: #cfd7dc;
+    --ok: #2b7a57;
+    --wait: #9a5f17;
+    --bad: #b23a3a;
+    --accent: #1f5f8b;
+    --accent-ink: #ffffff;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --table: #151a1e; --sheet: #1d2429; --ink: #e3e8eb; --muted: #95a2aa;
+      --rule: #313b42; --ok: #63bb91; --wait: #e0a458; --bad: #e57d7d;
+      --accent: #7db7e0; --accent-ink: #0f1a22; color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; background: var(--table); color: var(--ink);
+    font: 16px/1.5 "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px 130px; }
+  h1 { font-size: 34px; line-height: 1.15; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.01em; }
+  h2 { font-size: 20px; font-weight: 600; margin: 48px 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .sheet { background: var(--sheet); border: 1px solid var(--rule); border-radius: 6px; }
+  .row { display: grid; gap: 12px; align-items: center; padding: 12px 16px; border-top: 1px solid var(--rule); }
+  .row:first-child { border-top: 0; }
+  .row { grid-template-columns: 1.5em 8em 1fr 11.5em; }
+  .day strong { display: block; }
+  .day span, .meta { color: var(--muted); font-size: 14px; }
+  .ok { color: var(--ok); } .wait { color: var(--wait); } .bad { color: var(--bad); }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 0 0 20px; }
+  button {
+    font: inherit; font-weight: 600; border-radius: 6px; padding: 9px 16px; cursor: pointer;
+    border: 1px solid var(--accent); background: transparent; color: var(--accent);
+  }
+  button.primary { background: var(--accent); color: var(--accent-ink); }
+  button.link { border: 0; padding: 0; font-size: inherit; text-decoration: underline; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  input[type=text] {
+    font: inherit; width: 100%; padding: 7px 10px; border-radius: 6px;
+    border: 1px solid var(--rule); background: var(--table); color: var(--ink);
+  }
+  .bar { height: 14px; background: var(--sheet); border: 1px solid var(--rule); border-radius: 7px; overflow: hidden; margin: 4px 0 8px; }
+  .bar div { height: 100%; width: 0; background: var(--accent); transition: width .4s linear; }
+  .progress { margin: 0 0 20px; }
+  .notice { padding: 12px 16px; border-left: 4px solid var(--bad); background: var(--sheet); margin: 0 0 20px; }
+  .notice ul { margin: 6px 0 0; padding-left: 20px; }
+  .empty { padding: 20px 16px; color: var(--muted); }
+  footer { margin-top: 48px; color: var(--muted); font-size: 14px; }
+  @media (max-width: 560px) {
+    .row { grid-template-columns: 1.5em 1fr; } .row > :nth-child(n+3) { grid-column: 2; }
+    h1 { font-size: 28px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .bar div { transition: none; } }
+  .row input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+  .head { display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; margin: 0 0 12px; }
+  .head label { color: var(--muted); font-size: 14px; }
+  .done { padding: 12px 16px; border-left: 4px solid var(--ok); background: var(--sheet); margin: 0 0 20px; }
+  .done p, .notice p { margin: 0; overflow-wrap: anywhere; }
+  .tray { position: fixed; inset: auto 0 0; background: var(--sheet); border-top: 1px solid var(--rule); }
+  .tray div { max-width: 760px; margin: 0 auto; padding: 12px 20px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .tray p { margin: 0; flex: 1 1 260px; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <section aria-live="polite">
+    <h1 id="headline">Asking the server…</h1>
+    <p class="sub" id="subline"></p>
+    <div id="messages"></div>
+    <div class="progress" id="progress" hidden>
+      <div class="bar"><div id="bar-fill"></div></div>
+      <div class="actions" style="align-items:center"><span class="meta" id="progress-text"></span><button class="link" id="stop">Stop</button></div>
+    </div>
+  </section>
+  <section>
+    <div class="head">
+      <button class="link" id="refresh">Refresh</button>
+      <label><input type="checkbox" id="filed"> Show filed shoots from this year and last</label>
+    </div>
+    <div class="sheet" id="list"></div>
+  </section>
+  <footer id="footer"></footer>
+</main>
+<div class="tray"><div>
+  <p id="summary"></p>
+  <button id="pull">Pull to this Mac</button>
+  <button class="primary" id="push">Push edits</button>
+</div></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const token = location.hash.slice(1);
+const picked = new Set();      // folder keys ticked in the list
+let removing = "";             // folder whose Remove button is waiting for confirmation
+let st = null, flash = null, lastList = "";
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+const gb = (b) => b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : Math.max(b > 0 ? 1 : 0, Math.round(b / 1e6)) + " MB";
+const key = (r) => r.path || "mac:" + r.folder;
+function time(seconds) {
+  const m = Math.max(1, Math.round(seconds / 60));
+  return m < 90 ? m + " min" : (m / 60).toFixed(1) + " hours";
+}
+function prettyDay(day) {
+  return new Date(day + "T12:00:00").toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+async function call(path, body) {
+  const res = await fetch("/api/" + path, {
+    method: body ? "POST" : "GET", cache: "no-store",
+    headers: { "X-Shoot": token, "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "shoot answered " + res.status);
+  return data;
+}
+
+function where(r) {
+  const parts = [];
+  if (r.local) {
+    parts.push(r.mine || !r.path ? '<span class="ok">On this Mac</span>' : "On this Mac, checked in on the server");
+    if (r.local.unsent) parts.push('<span class="wait">' + plural(r.local.unsent, "file") + " to push</span>");
+  } else if (r.checked_out) {
+    parts.push('<span class="wait">Checked out to ' + esc(r.checked_out.by) + "</span>");
+  } else parts.push("On the server");
+  if (!r.path) parts.push("Not found on the server");
+  return parts.join("<br>");
+}
+
+function renderList() {
+  const running = st.job.status === "running";
+  const json = JSON.stringify([st.shoots, [...picked], removing, running, st.loading]);
+  if (json === lastList) return;
+  lastList = json;
+  if (!st.shoots.length) {
+    $("list").innerHTML = '<div class="empty">' + (st.loading ? "Looking for shoots…" : "No shoots in the inbox and none on this Mac.") + "</div>";
+    return;
+  }
+  const focus = document.activeElement && document.activeElement.dataset.pick;
+  $("list").innerHTML = st.shoots.map((r) => {
+    const k = key(r);
+    const counts = r.path ? plural(r.raws || r.photos, r.raws ? "RAW" : "photo") + ", " + r.edited + " edited, " + r.exported + " exported" : "";
+    let action = "";
+    if (r.local && r.path && !running) {
+      action = removing === r.local.folder
+        ? '<button class="link" data-remove-yes="' + esc(r.local.folder) + '">Remove it</button> <button class="link" data-remove="">Cancel</button>'
+        : '<button class="link" data-remove="' + esc(r.local.folder) + '">Remove local copy</button>';
+    }
+    const confirm = removing && r.local && removing === r.local.folder
+      ? '<div class="meta">Frees ' + gb(r.local.bytes) + " on this Mac, after checking that the server has every file.</div>" : "";
+    return '<div class="row"><input type="checkbox" data-pick="' + esc(k) + '"' + (picked.has(k) ? " checked" : "") + (running ? " disabled" : "") +
+      ' aria-label="Select ' + esc(r.folder) + '"><div class="day"><strong>' + prettyDay(r.day) + "</strong><span>" + esc(r.name || (r.path.startsWith("inbox/") ? "Inbox" : "")) +
+      "</span></div><div>" + counts + '<div class="meta">' + (r.path ? gb(r.bytes) : "") + "</div>" + confirm + "</div><div class=\"meta\">" + where(r) + (action ? "<br>" + action : "") + "</div></div>";
+  }).join("");
+  if (focus) { const el = document.querySelector('[data-pick="' + CSS.escape(focus) + '"]'); if (el) el.focus(); }
+}
+
+function selection() {
+  const rows = st.shoots.filter((r) => picked.has(key(r)));
+  return {
+    rows,
+    pull: rows.filter((r) => r.path && (!r.checked_out || r.mine)),
+    push: rows.filter((r) => r.local && r.path),
+  };
+}
+
+function renderTray() {
+  const running = st.job.status === "running", s = selection();
+  const need = s.pull.reduce((n, r) => n + Math.max(0, r.bytes - (r.local ? r.local.bytes : 0)), 0);
+  const fits = need + st.spare < st.free;
+  let text = "Tick the days you want. " + gb(st.free) + " free on this Mac.";
+  if (s.rows.length) {
+    text = plural(s.rows.length, "day") + " ticked. ";
+    if (s.pull.length && need > 0) {
+      text += "To pull: " + gb(need) + ", about " + time(need / st.rate.rate) + (st.where === "away" ? " through your home upload" : " at home") +
+        (st.rate.measured ? "" : " (a guess until the first pull)") + ". " + gb(st.free) + " free.";
+      if (!fits) text += " Not enough space on this Mac.";
+    }
+  }
+  $("summary").textContent = text;
+  $("summary").className = fits ? "" : "bad";
+  $("pull").disabled = running || !st.connected || !s.pull.length || !fits;
+  $("push").disabled = running || !st.connected || !s.push.length;
+}
+
+function renderJob() {
+  const j = st.job, running = j.status === "running";
+  $("progress").hidden = !running;
+  if (running) {
+    const pct = j.bytes_total ? Math.min(100, 100 * j.bytes_done / j.bytes_total) : 0;
+    $("bar-fill").style.width = pct.toFixed(1) + "%";
+    const secs = Date.now() / 1000 - j.phase_started;
+    const rate = secs > 5 ? j.bytes_done / secs : 0;
+    $("progress-text").textContent = j.phase + (j.bytes_total ? ": " + gb(Math.min(j.bytes_done, j.bytes_total)) + " of " + gb(j.bytes_total) : "") +
+      (rate && j.bytes_total > j.bytes_done && j.bytes_total > 1e8 ? ", about " + time((j.bytes_total - j.bytes_done) / rate) + " left" : "");
+  }
+  const bad = [], good = running ? [] : (j.notes || []);
+  if (flash && Date.now() < flash.until) bad.push(flash.msg);
+  if (st.error) bad.push(st.error);
+  if (j.status === "error") bad.push(j.error);
+  $("messages").innerHTML =
+    (bad.length ? '<div class="notice">' + bad.map((m) => "<p>" + esc(m) + "</p>").join("") +
+      (/held back/.test(j.error || "") && !running ? '<p><button class="link" id="send-all">Send them anyway</button></p>' : "") + "</div>" : "") +
+    (good.length ? '<div class="done">' + good.map((m) => "<p>" + esc(m) + "</p>").join("") + "</div>" : "");
+}
+
+function render() {
+  const known = new Set(st.shoots.map(key));
+  if (!st.loading && st.connected) for (const k of picked) if (!known.has(k)) picked.delete(k);
+  const here = st.shoots.filter((r) => r.local), waiting = here.filter((r) => r.local.unsent);
+  $("headline").textContent = st.job.status === "running" ? st.job.title + " in progress"
+    : waiting.length ? plural(waiting.length, "day") + " with edits to push"
+    : here.length ? plural(here.length, "day") + " on this Mac" : "Nothing checked out";
+  $("subline").textContent = st.loading ? "Asking the server…" : !st.connected ? "The server cannot be reached. Your local edits are safe; push when you are back online."
+    : st.where === "away" ? "Connected through Tailscale. Pushing is quick; pulling RAWs is slow." : "Connected at home.";
+  $("footer").textContent = "Edit in " + st.work + "/<day>. Export into the exports folder inside that day.";
+  $("filed").checked = st.filed;
+  $("refresh").disabled = st.loading || st.job.status === "running";
+  renderJob(); renderList(); renderTray();
+}
+
+async function refresh() {
+  try { st = await call("state"); render(); }
+  catch (e) {
+    $("headline").textContent = "shoot is not running";
+    $("subline").textContent = e instanceof TypeError ? "Start it again in Terminal: shoot ui" : e.message;
+    $("pull").disabled = $("push").disabled = true;
+  }
+}
+async function act(path, body) {
+  try { await call(path, body); } catch (e) { flash = { msg: e.message, until: Date.now() + 10000 }; }
+  refresh();
+}
+
+$("list").addEventListener("change", (e) => {
+  const k = e.target.dataset.pick;
+  if (!k) return;
+  if (e.target.checked) picked.add(k); else picked.delete(k);
+  render();
+});
+$("list").addEventListener("click", (e) => {
+  const d = e.target.dataset;
+  if (d.removeYes) { removing = ""; act("remove", { folders: [d.removeYes] }); }
+  else if ("remove" in d) { removing = d.remove; render(); }
+});
+$("messages").addEventListener("click", (e) => {
+  if (e.target.id === "send-all") act("push", { folders: selection().push.map((r) => r.local.folder), all_exports: true });
+});
+$("pull").onclick = () => act("pull", { paths: selection().pull.map((r) => r.path) });
+$("push").onclick = () => act("push", { folders: selection().push.map((r) => r.local.folder) });
+$("stop").onclick = () => act("stop", {});
+$("refresh").onclick = () => act("refresh", {});
+$("filed").onchange = (e) => act("refresh", { filed: e.target.checked });
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
